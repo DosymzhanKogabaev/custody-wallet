@@ -1,0 +1,17 @@
+# Services for integration tests: `docker compose -f docker-compose.test.yml up -d`, then `npm run test:int`.
+services:
+  postgres-test:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: wallet
+      POSTGRES_PASSWORD: wallet
+      POSTGRES_DB: postgres
+    ports:
+      - '55432:5432'
+    tmpfs:
+      - /var/lib/postgresql/data
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U wallet']
+      interval: 2s
+      timeout: 3s
+      retries: 20

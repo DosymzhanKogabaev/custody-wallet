@@ -14,7 +14,8 @@ export interface TestApp {
 
 export async function createTestApp(): Promise<TestApp> {
   const moduleRef = await Test.createTestingModule({ imports: [AppModule] }).compile();
-  const app = moduleRef.createNestApplication<NestFastifyApplication>(createHttpAdapter());
+  // No logger: the services log reorgs and credits, which is noise in test output.
+  const app = moduleRef.createNestApplication<NestFastifyApplication>(createHttpAdapter(), { logger: false });
   configureApp(app, { swagger: false });
   await app.init();
   await app.getHttpAdapter().getInstance().ready();
@@ -27,7 +28,7 @@ export async function createTestApp(): Promise<TestApp> {
  */
 export async function resetDatabase(db: Database): Promise<void> {
   await db.execute(
-    sql`TRUNCATE users, deposit_addresses, ledger_accounts, ledger_transactions, ledger_entries RESTART IDENTITY CASCADE`,
+    sql`TRUNCATE users, deposit_addresses, ledger_accounts, ledger_transactions, ledger_entries, deposits, chain_blocks, indexer_state RESTART IDENTITY CASCADE`,
   );
   await db.execute(sql`ALTER SEQUENCE deposit_address_index_seq RESTART`);
 }

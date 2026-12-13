@@ -11,7 +11,7 @@
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
     "start": "node dist/main.js",
-    "start:dev": "nest start --watch",
+    "start:dev": "nest start --watch --exec \"node --env-file-if-exists=.env\"",
     "typecheck": "tsc --noEmit",
     "lint": "eslint .",
     "format": "prettier --write .",
@@ -19,7 +19,8 @@
     "db:migrate": "node dist/db/migrate.js",
     "test": "vitest run",
     "test:int": "vitest run -c vitest.int.config.ts",
-    "test:all": "npm test && npm run test:int"
+    "test:all": "npm test && npm run test:int",
+    "contracts:build": "sh scripts/build-contracts.sh"
   },
   "dependencies": {
     "@fastify/static": "^10.1.12",

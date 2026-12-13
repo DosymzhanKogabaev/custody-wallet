@@ -15,6 +15,13 @@
       "when": 1797144230958,
       "tag": "0001_ledger_invariants",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1797147057215,
+      "tag": "0002_deposit_indexer",
+      "breakpoints": true
     }
   ]
 }

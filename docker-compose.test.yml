@@ -15,3 +15,16 @@ services:
       interval: 2s
       timeout: 3s
       retries: 20
+
+  # Local EVM chain. Blocks are mined on demand: one per transaction, plus the
+  # blocks a test mines explicitly. Snapshots and reverts simulate reorgs.
+  anvil:
+    image: ghcr.io/foundry-rs/foundry:v1.5.1
+    command: ['anvil --host 0.0.0.0 --chain-id 31337 --silent']
+    ports:
+      - '58545:8545'
+    healthcheck:
+      test: ['CMD-SHELL', 'cast block-number --rpc-url http://127.0.0.1:8545']
+      interval: 2s
+      timeout: 3s
+      retries: 20

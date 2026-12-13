@@ -1,5 +1,6 @@
 import { sql } from 'drizzle-orm';
 import {
+  bigint,
   bigserial,
   boolean,
   check,
@@ -10,6 +11,7 @@ import {
   pgEnum,
   pgSequence,
   pgTable,
+  primaryKey,
   smallint,
   text,
   timestamp,
@@ -155,3 +157,72 @@ export const depositAddresses = pgTable(
     unique('deposit_addresses_chain_index_uq').on(t.chainId, t.derivationIndex),
   ],
 );
+
+/**
+ * The chain as the indexer has verified it: each stored block's parent is the
+ * stored block below it. A reorg rewinds this table to the common ancestor.
+ * Only a recent window is kept; older blocks are pruned.
+ */
+export const chainBlocks = pgTable(
+  'chain_blocks',
+  {
+    chainId: integer('chain_id').notNull(),
+    number: bigint('number', { mode: 'number' }).notNull(),
+    hash: text('hash').notNull(),
+    parentHash: text('parent_hash').notNull(),
+    indexedAt: timestamp('indexed_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [primaryKey({ name: 'chain_blocks_pk', columns: [t.chainId, t.number] })],
+);
+
+/**
+ * pending: seen on chain, waiting for confirmations.
+ * credited: confirmed and posted to the ledger.
+ * orphaned: its block was dropped by a reorg before it was credited.
+ * below_minimum: smaller than the asset's minimum deposit; recorded, never credited.
+ */
+export const depositStatus = pgEnum('deposit_status', ['pending', 'credited', 'orphaned', 'below_minimum']);
+
+export const deposits = pgTable(
+  'deposits',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    chainId: integer('chain_id').notNull(),
+    assetId: uuid('asset_id')
+      .notNull()
+      .references(() => assets.id),
+    userId: uuid('user_id')
+      .notNull()
+      .references(() => users.id),
+    address: text('address').notNull(),
+    txHash: text('tx_hash').notNull(),
+    /** Position of the Transfer log in the block; null for a native coin transfer. */
+    logIndex: integer('log_index'),
+    blockNumber: bigint('block_number', { mode: 'number' }).notNull(),
+    blockHash: text('block_hash').notNull(),
+    amount: amount('amount').notNull(),
+    status: depositStatus('status').notNull(),
+    ledgerTransactionId: uuid('ledger_transaction_id').references(() => ledgerTransactions.id),
+    detectedAt: timestamp('detected_at', { withTimezone: true }).notNull().defaultNow(),
+    creditedAt: timestamp('credited_at', { withTimezone: true }),
+    updatedAt: updatedAt(),
+  },
+  (t) => [
+    // A transfer is identified by where it was seen. The same transaction mined
+    // again in another block after a reorg is a new row with its own confirmations.
+    unique('deposits_occurrence_uq').on(t.chainId, t.blockHash, t.txHash, t.logIndex).nullsNotDistinct(),
+    index('deposits_pending_idx')
+      .on(t.chainId, t.blockNumber)
+      .where(sql`${t.status} = 'pending'`),
+    index('deposits_user_idx').on(t.userId, t.detectedAt),
+    check('deposits_amount_positive', sql`${t.amount} > 0`),
+    check('deposits_credited_has_ledger_tx', sql`(${t.status} = 'credited') = (${t.ledgerTransactionId} IS NOT NULL)`),
+  ],
+);
+
+/** Set when the indexer stops itself (a reorg deeper than the confirmation depth); cleared by an operator. */
+export const indexerState = pgTable('indexer_state', {
+  chainId: integer('chain_id').primaryKey(),
+  haltedReason: text('halted_reason'),
+  haltedAt: timestamp('halted_at', { withTimezone: true }),
+});

@@ -7,6 +7,8 @@ x-app-env: &app-env
   CHAIN_ID: '31337'
   NATIVE_SYMBOL: ETH
   TOKENS: TUSD:0x5FbDB2315678afecb367f032d93F642f64180aa3:6:1000000
+  RPC_URL: http://anvil:8545
+  CONFIRMATIONS: '6'
   DEPOSIT_XPUB: xpub6CzSmYb2ky2T6fK413p1yEjCG4sjoCuzw6C37d3XAshNSLtD98gqqp6etTQ6S2YrhT6yR6WrezTBc2GnU1zA9uBftsVG5KPYaGXP51LWDRD # dev-only key, mnemonic in test/support/env.ts
 
 services:
@@ -25,6 +27,37 @@ services:
       interval: 2s
       timeout: 3s
       retries: 20
+
+  # Local EVM chain mining a block every 2 seconds, so deposits gain confirmations.
+  # State is saved to a volume, so a restart does not look like a full-chain reorg.
+  anvil:
+    image: ghcr.io/foundry-rs/foundry:v1.5.1
+    command: ['anvil --host 0.0.0.0 --chain-id 31337 --block-time 2 --state /state/anvil.json --state-interval 5']
+    user: root
+    ports:
+      - '8545:8545'
+    volumes:
+      - anvil-state:/state
+    healthcheck:
+      test: ['CMD-SHELL', 'cast block-number --rpc-url http://127.0.0.1:8545']
+      interval: 2s
+      timeout: 3s
+      retries: 20
+
+  # Places the TestUSD token at its configured address.
+  chain-setup:
+    image: ghcr.io/foundry-rs/foundry:v1.5.1
+    # $$ escapes Compose interpolation, so the shell in the container runs the substitution.
+    command:
+      [
+        'cast rpc --rpc-url http://anvil:8545 anvil_setCode 0x5FbDB2315678afecb367f032d93F642f64180aa3 "$$(cat /contracts/TestUSD.runtime.hex)"',
+      ]
+    volumes:
+      - ./contracts:/contracts:ro
+    depends_on:
+      anvil:
+        condition: service_healthy
+    restart: 'no'
 
   # Migrations run once, as their own job, before any app process starts.
   migrate:
@@ -49,5 +82,19 @@ services:
       migrate:
         condition: service_completed_successfully
 
+  # Same image, running the background jobs. Its HTTP port serves health checks only and is not published.
+  worker:
+    build: .
+    environment:
+      <<: *app-env
+      NODE_ENV: production
+      WORKERS: indexer
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      chain-setup:
+        condition: service_completed_successfully
+
 volumes:
   postgres-data:
+  anvil-state:

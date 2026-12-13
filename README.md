@@ -9,10 +9,10 @@ A custodial wallet backend for EVM chains, built the way a casino, exchange or p
 | Phase | Scope                                                                             | State   |
 | ----- | --------------------------------------------------------------------------------- | ------- |
 | 1     | Ledger, users, HD deposit addresses, operator API, Docker, CI                     | done    |
-| 2     | Deposit indexer: block scanning, confirmations, reorg handling                    | next    |
-| 3     | Withdrawals: holds, limits, signing, nonce management, confirmation tracking      | planned |
+| 2     | Deposit indexer: block scanning, confirmations, reorg handling                    | done    |
+| 3     | Withdrawals: holds, limits, signing, nonce management, confirmation tracking      | next    |
 | 4     | Transactional outbox, Kafka, signed webhooks with retries and a dead-letter topic | planned |
-| 5     | Two API replicas behind nginx, leader election for workers, metrics               | planned |
+| 5     | Two API replicas behind nginx, metrics, alerting                                  | planned |
 
 ## How money is modelled
 
@@ -40,6 +40,24 @@ Why these choices and not the alternatives: see [DECISIONS.md](DECISIONS.md).
 
 Addresses follow the standard path `m/44'/60'/0'/0/i` and are derived from an account-level **xpub**. The API process never holds a private key: anyone who reads its config can watch deposits but cannot move funds.
 
+## Deposits
+
+A worker follows the chain block by block and keeps a verified copy of its recent part: a block is stored only if its parent hash matches the stored block below it. In each block it looks for native coin transfers and ERC-20 `Transfer` logs of the configured tokens into deposit addresses.
+
+```
+detected ──(N confirmations)──> pending ──> credited      (posted to the ledger in the same transaction)
+              │                    │
+              │                    └──(its block replaced by a reorg)──> orphaned
+              └──(below the asset's minimum)──> below_minimum
+```
+
+- **Confirmations** are counted from the indexer's own verified tip, not from the node's head, so a deposit is never credited on the strength of blocks nobody has checked.
+- **Reorgs.** When a new block's parent hash does not match, or the stored tip disappears (the new chain can be shorter), the indexer walks back to the common ancestor and drops everything above it in one transaction. Pending deposits in the dropped blocks become `orphaned`; if the same transaction is mined again, it is a new deposit that waits for its own confirmations, so it is credited exactly once.
+- **Deeper reorgs.** A credited deposit is never reversed automatically. If a reorg would remove one, the indexer halts and records why; deposits stop being processed until an operator reconciles and clears the halt.
+- **One indexer at a time.** Any number of worker replicas can run; a PostgreSQL advisory lock picks the one that indexes, and a standby takes over within seconds when it dies.
+
+The test suite stages these situations on a real local chain (Anvil): a deposit whose block is replaced, a replacement chain shorter than the indexed one, a transaction mined again in a different block, and a reorg deeper than the confirmation depth.
+
 ## Running it
 
 Requires Docker.
@@ -48,7 +66,7 @@ Requires Docker.
 docker compose up --build
 ```
 
-This starts PostgreSQL, runs the migrations as a one-off job, then starts the API on port 3000. OpenAPI docs are at <http://localhost:3000/docs>.
+This starts PostgreSQL and a local chain (Anvil, a block every 2 seconds, with a test token TUSD), runs the migrations as a one-off job, then starts the API on port 3000 and the indexer worker. Deposits are credited after 6 confirmations. OpenAPI docs are at <http://localhost:3000/docs>.
 
 ```bash
 KEY=dev-api-key-change-me-0123456789abcdef
@@ -63,28 +81,46 @@ curl -H "Authorization: Bearer $KEY" localhost:3000/v1/users/player-1
 curl -H "Authorization: Bearer $KEY" "localhost:3000/v1/users/player-1/entries?limit=20"
 ```
 
+To make a deposit, send funds to the user's `depositAddress` from a prefunded Anvil account:
+
+```bash
+ADDRESS=0x...   # depositAddress from the PUT above
+PAYER=0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d   # Anvil's public dev key #1
+RPC="--rpc-url http://127.0.0.1:8545 --private-key $PAYER"
+
+docker compose exec anvil cast send $RPC $ADDRESS --value 0.25ether
+docker compose exec anvil cast send $RPC 0x5FbDB2315678afecb367f032d93F642f64180aa3 "mint(address,uint256)" $ADDRESS 25000000
+
+# Watch the confirmations grow until both are credited (about 12 seconds)
+curl -H "Authorization: Bearer $KEY" localhost:3000/v1/users/player-1/deposits
+```
+
 ## Tests
 
 ```bash
 npm ci
 npm test                                          # unit tests
-docker compose -f docker-compose.test.yml up -d   # PostgreSQL for integration tests
-npm run test:int                                  # integration tests against a real database
+docker compose -f docker-compose.test.yml up -d   # PostgreSQL and Anvil for integration tests
+npm run test:int                                  # integration tests against a real database and chain
 ```
 
-The integration tests run against PostgreSQL, not mocks. Among other things they check that 25 concurrent withdrawals racing for one balance never overdraw it, that transfers locking the same accounts in opposite directions never deadlock, that the database refuses an unbalanced or edited ledger even when the service is bypassed, and that concurrent creation of one user yields one user and one address.
+The integration tests run against PostgreSQL and Anvil, not mocks. Among other things they check that 25 concurrent withdrawals racing for one balance never overdraw it, that transfers locking the same accounts in opposite directions never deadlock, that the database refuses an unbalanced or edited ledger even when the service is bypassed, and that concurrent creation of one user yields one user and one address.
 
 ## Layout
 
 ```
 src/
   assets/     configured assets, registered in the database on start
+  chain/      JSON-RPC client
   common/     errors, API key guard, error filter
   config/     environment schema (zod), validated at start
   db/         Drizzle schema, migrations runner
+  deposits/   block scanner, indexer with reorg handling, deposits API
   ledger/     double-entry posting, balances, history
   users/      operator API for users
   wallet/     HD deposit address derivation from an xpub
+  workers/    leader election for background jobs
+contracts/    TestUSD, a minimal ERC-20 for local use, and its compiled runtime code (npm run contracts:build)
 drizzle/      SQL migrations, including the ledger invariants
 test/         integration tests
 ```

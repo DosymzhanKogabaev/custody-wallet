@@ -61,3 +61,45 @@ The wallet serves one operator (the casino or exchange backend), authenticated b
 ## Docker image
 
 Multi-stage build on `node:22-alpine`: the runtime image has compiled JavaScript, production dependencies and migrations only, and runs as the unprivileged `node` user, about 530 MB uncompressed. Production `node_modules` is about 250 MB, a third of it `viem` and its `ox` dependency; bundling the app could shrink it further, at the cost of a less transparent build.
+
+## Deposits: one block at a time, verified by parent hash
+
+The indexer stores each block it processes (number, hash, parent hash) and accepts the next block only if its parent hash is the stored tip's hash. That makes `chain_blocks` a chain the indexer has verified itself, and turns reorg detection into a comparison of two hashes. Only the last `MAX_REORG_DEPTH` blocks are kept.
+
+Processing one block per step is slow for catching up on a long history, but every step is a small transaction that is easy to reason about. A faster version would fetch logs for a range of blocks that are already below the reorg window, where the parent-hash check matters less, and keep block-by-block processing near the head.
+
+Within a block, logs are fetched by block hash, not by number: if the chain reorganises between two RPC calls, a query by number could mix logs of two different blocks. For the same reason, a native transfer's receipt must come from the block being processed, or the step is retried.
+
+## Confirmations count from the verified tip
+
+A deposit in block `b` has `tip - b + 1` confirmations, where `tip` is the newest block the indexer has verified, not the node's latest block. The node may already be on a branch where the deposit's block no longer exists; until the indexer has walked that far, it has not seen the evidence. Counting from the node's head would credit on the strength of blocks nobody checked.
+
+The default is 12 confirmations, the traditional Ethereum figure from proof-of-work days. Since the Merge, many custodians wait for finality instead (about two epochs, 64 blocks), and a production setup would set the depth per chain and per asset, or follow the `finalized` block tag on chains that have one.
+
+## Reorgs: orphan what is pending, halt on what is credited
+
+When the indexer finds that its tip was replaced, it walks back until a stored block's hash matches the node's block at that height, and in one transaction deletes the stored blocks above that ancestor and marks their pending deposits `orphaned`.
+
+A deposit is identified by where it was seen (block hash, transaction hash, log index), not by the transaction alone. If the same transaction is mined again on the new branch, it is a new deposit that waits for its own confirmations. The log index may change between branches anyway, so it cannot be the identity of a transfer across a reorg. The old row stays as `orphaned`, so the history shows what happened.
+
+A reorg that would remove a credited deposit is deeper than the confirmation depth, which by definition should not happen. The indexer does not try to reverse the credit: by then the user may have bet or withdrawn the funds, and the reversal might not even fit in their balance. It halts, records the reason, and waits for an operator. Stopping deposits is the safe failure mode for a custodian; silently guessing is not.
+
+The rewind locks the affected deposit rows (`SELECT ... FOR UPDATE`), so a credit running at the same moment either commits first and is then seen as credited, or waits and then finds the deposit no longer pending.
+
+## What deposits are not seen
+
+- Native coin sent by a contract (an internal transaction) carries no log and does not appear in the block's transaction list; seeing it needs trace APIs (`debug_traceBlock` or a provider's equivalent). Exchanges usually accept that limitation or run tracing nodes.
+- Only configured tokens are watched. Tokens that charge fees on transfer or rebase would need balance-based accounting instead of event-based accounting.
+- Deposits below the asset's minimum are recorded as `below_minimum` and not credited. Dust sent to many addresses is a common way to poison address histories, and crediting it costs more in sweeping gas than it is worth.
+
+## Leader election with a PostgreSQL advisory lock
+
+Exactly one process should index a chain. Workers compete for a session-level advisory lock on a dedicated connection; the holder indexes, the others retry every few seconds. If the leader crashes or its connection breaks, PostgreSQL releases the lock and a standby takes over. This needs no extra infrastructure, since PostgreSQL is already the source of truth.
+
+The lock has no fencing token, so a leader that lost its connection can still finish the step it was in. Every write the indexer makes tolerates that: blocks are inserted with `ON CONFLICT DO NOTHING`, deposits are unique by where they were seen, and crediting is a guarded status transition (`pending` to `credited` under a row lock) whose ledger posting has an idempotency key. Something like etcd or Kubernetes leases would give fencing, at the cost of another moving part.
+
+## A local chain for tests: Anvil
+
+The tests run against Anvil, a local EVM node. It can take snapshots and revert to them, which is how the tests stage reorgs: snapshot, send a deposit, let the indexer see it, revert, mine a different branch. That exercises the same RPC calls a real node answers, so the tests cover the code that talks to the chain, not a mock of it.
+
+The test token is a minimal ERC-20 written for this project (`contracts/TestUSD.sol`) with no constructor state. Its compiled runtime code is placed at the configured address with `anvil_setCode`, so the token address is the same on every run without depending on deployment order.

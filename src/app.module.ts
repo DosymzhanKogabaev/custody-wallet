@@ -3,9 +3,11 @@ import { APP_GUARD } from '@nestjs/core';
 import { LoggerModule } from 'nestjs-pino';
 import { randomUUID } from 'node:crypto';
 import { AssetsModule } from './assets/assets.module.js';
+import { ChainModule } from './chain/chain.module.js';
 import { ApiKeyGuard } from './common/api-key.guard.js';
 import { AppConfig, ConfigModule } from './config/config.module.js';
 import { DbModule } from './db/db.module.js';
+import { DepositsModule } from './deposits/deposits.module.js';
 import { HealthController } from './health/health.controller.js';
 import { LedgerModule } from './ledger/ledger.module.js';
 import { UsersModule } from './users/users.module.js';
@@ -40,6 +42,8 @@ import { WalletModule } from './wallet/wallet.module.js';
     LedgerModule,
     WalletModule,
     UsersModule,
+    ChainModule,
+    DepositsModule,
   ],
   controllers: [HealthController],
   providers: [{ provide: APP_GUARD, useClass: ApiKeyGuard }],

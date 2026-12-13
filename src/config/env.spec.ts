@@ -6,6 +6,7 @@ const base = {
   API_KEY: 'x'.repeat(32),
   CHAIN_ID: '31337',
   DEPOSIT_XPUB: 'xpub-placeholder',
+  RPC_URL: 'http://localhost:8545',
 };
 
 describe('loadEnv', () => {
@@ -17,6 +18,8 @@ describe('loadEnv', () => {
     });
     expect(env.PORT).toBe(3000);
     expect(env.NATIVE_SYMBOL).toBe('ETH');
+    expect(env.CONFIRMATIONS).toBe(12);
+    expect(env.WORKERS).toEqual([]);
     expect(env.TOKENS).toEqual([
       // Addresses come out EIP-55 checksummed whatever the input case.
       {
@@ -29,12 +32,19 @@ describe('loadEnv', () => {
     ]);
   });
 
+  it('parses the worker list', () => {
+    expect(loadEnv({ ...base, WORKERS: ' indexer ' }).WORKERS).toEqual(['indexer']);
+  });
+
   it.each([
     ['a short API key', { API_KEY: 'short' }],
     ['a bad token address', { TOKENS: 'TUSD:0x123:6' }],
     ['a lowercase symbol', { TOKENS: 'tusd:0x5FbDB2315678afecb367f032d93F642f64180aa3:6' }],
     ['fractional decimals', { TOKENS: 'TUSD:0x5FbDB2315678afecb367f032d93F642f64180aa3:6.5' }],
     ['a non-postgres database url', { DATABASE_URL: 'mysql://localhost/db' }],
+    ['a websocket RPC url', { RPC_URL: 'ws://localhost:8545' }],
+    ['an unknown worker', { WORKERS: 'indexer,miner' }],
+    ['a reorg window shorter than the confirmation depth', { CONFIRMATIONS: '20', MAX_REORG_DEPTH: '10' }],
   ])('rejects %s', (_name, override) => {
     expect(() => loadEnv({ ...base, ...override })).toThrow(/Invalid environment/);
   });

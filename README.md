@@ -6,13 +6,13 @@ A custodial wallet backend for EVM chains, built the way a casino, exchange or p
 
 ## Status
 
-| Phase | Scope                                                                             | State   |
-| ----- | --------------------------------------------------------------------------------- | ------- |
-| 1     | Ledger, users, HD deposit addresses, operator API, Docker, CI                     | done    |
-| 2     | Deposit indexer: block scanning, confirmations, reorg handling                    | done    |
-| 3     | Withdrawals: holds, limits, signing, nonce management, confirmation tracking      | done    |
-| 4     | Transactional outbox, Kafka, signed webhooks with retries and a dead-letter topic | next    |
-| 5     | Two API replicas behind nginx, metrics, alerting                                  | planned |
+| Phase | Scope                                                                             | State |
+| ----- | --------------------------------------------------------------------------------- | ----- |
+| 1     | Ledger, users, HD deposit addresses, operator API, Docker, CI                     | done  |
+| 2     | Deposit indexer: block scanning, confirmations, reorg handling                    | done  |
+| 3     | Withdrawals: holds, limits, signing, nonce management, confirmation tracking      | done  |
+| 4     | Transactional outbox, Kafka, signed webhooks with retries and a dead-letter topic | done  |
+| 5     | Two API replicas behind nginx, metrics, alerting                                  | next  |
 
 ## How money is modelled
 
@@ -73,6 +73,25 @@ request ──> pending ──(signer)──> signed ──(node accepts)──>
 - **Settling.** After N confirmations the held amount leaves the ledger, and the gas the hot wallet paid is booked as a network fee, also for token withdrawals and reverted transactions. A reverted withdrawal releases its hold back to the user.
 - **Safety stop.** If the hot wallet's nonce on chain is ahead of what the service has signed, something else is using the key, and the worker stops signing.
 
+## Events and webhooks
+
+Every change the operator cares about produces an event: `deposit.detected`, `deposit.credited`, `deposit.orphaned`, `withdrawal.broadcast`, `withdrawal.confirmed`, `withdrawal.failed`, `withdrawal.cancelled`.
+
+```
+state change + outbox row        outbox relay           webhook dispatcher
+(one DB transaction)      ──>    (one leader)    ──>    (consumer group)    ──>  operator endpoint
+                                 Kafka: <prefix>.events     │ on failure
+                                                            v
+                                 <prefix>.webhooks.retry.0 -> .retry.1 -> ... -> <prefix>.webhooks.dlq
+```
+
+- **Transactional outbox.** The event row is written in the same database transaction as the change it describes, so a change cannot happen without its event, and an event cannot describe a change that was rolled back.
+- **Kafka.** A relay publishes outbox rows in order with an idempotent producer, keyed by user, so one user's events stay in order on one partition. Anything else can consume the same topic: analytics, notifications, a risk engine.
+- **Webhooks.** A consumer group delivers each event to the operator's URL, signed with HMAC-SHA256 as in the [Standard Webhooks](https://www.standardwebhooks.com/) spec (`webhook-id`, `webhook-timestamp`, `webhook-signature`). A failed delivery does not block the partition: the event moves to a retry topic with a delay, then to the next one, and after the last to a dead-letter topic.
+- **At least once.** An event can arrive twice (after a crash or a retry), so receivers deduplicate by `webhook-id`. Each event carries the full current state of its deposit or withdrawal.
+
+[`scripts/webhook-receiver.mjs`](scripts/webhook-receiver.mjs) is a dependency-free example of the receiving side: signature check, timestamp tolerance and deduplication. The local stack runs it as the "operator".
+
 ## Running it
 
 Requires Docker.
@@ -81,7 +100,7 @@ Requires Docker.
 docker compose up --build
 ```
 
-This starts PostgreSQL and a local chain (Anvil, a block every 2 seconds, with a test token TUSD and a funded hot wallet), runs the migrations as a one-off job, then starts the API on port 3000 and a worker that runs the deposit indexer and the withdrawal sender. Deposits are credited after 6 confirmations. OpenAPI docs are at <http://localhost:3000/docs>.
+This starts PostgreSQL and a local chain (Anvil, a block every 2 seconds, with a test token TUSD and a funded hot wallet), runs the migrations as a one-off job, then starts Redpanda (Kafka), the API on port 3000, a worker that runs the deposit indexer, the withdrawal sender, the outbox relay and webhook delivery, and a webhook receiver that plays the operator. Deposits are credited after 6 confirmations. OpenAPI docs are at <http://localhost:3000/docs>.
 
 ```bash
 KEY=dev-api-key-change-me-0123456789abcdef
@@ -121,16 +140,26 @@ curl -X POST -H "Authorization: Bearer $KEY" -H "Idempotency-Key: payout-1" -H "
 curl -H "Authorization: Bearer $KEY" localhost:3000/v1/withdrawals/<id>
 ```
 
+Every step arrives at the operator as a signed webhook:
+
+```bash
+docker compose logs -f webhook-receiver
+# deposit.detected user=player-1 250000000000000000 ETH status=pending tx=0x...
+# deposit.credited user=player-1 250000000000000000 ETH status=credited tx=0x...
+# withdrawal.broadcast user=player-1 100000000000000000 ETH status=broadcast tx=0x...
+# withdrawal.confirmed user=player-1 100000000000000000 ETH status=confirmed tx=0x...
+```
+
 ## Tests
 
 ```bash
 npm ci
 npm test                                          # unit tests
-docker compose -f docker-compose.test.yml up -d   # PostgreSQL and Anvil for integration tests
-npm run test:int                                  # integration tests against a real database and chain
+docker compose -f docker-compose.test.yml up -d   # PostgreSQL, Anvil and Redpanda for integration tests
+npm run test:int                                  # integration tests against a real database, chain and broker
 ```
 
-The integration tests run against PostgreSQL and Anvil, not mocks. Among other things they check that 25 concurrent withdrawals racing for one balance never overdraw it, that transfers locking the same accounts in opposite directions never deadlock, that the database refuses an unbalanced or edited ledger even when the service is bypassed, and that concurrent creation of one user yields one user and one address.
+The integration tests run against PostgreSQL, Anvil and Redpanda, not mocks. Among other things they check that 25 concurrent withdrawals racing for one balance never overdraw it, that transfers locking the same accounts in opposite directions never deadlock, that the database refuses an unbalanced or edited ledger even when the service is bypassed, and that concurrent creation of one user yields one user and one address.
 
 ## Layout
 
@@ -142,12 +171,16 @@ src/
   config/       environment schema (zod), validated at start
   db/           Drizzle schema, migrations runner
   deposits/     block scanner, indexer with reorg handling, deposits API
+  kafka/        producer, consumers and topic setup
   ledger/       double-entry posting, balances, history
+  outbox/       events written with each change, relay to Kafka
   users/        operator API for users
   wallet/       HD deposit address derivation from an xpub, hot wallet signer
+  webhooks/     signed delivery with retry topics and a dead-letter topic
   withdrawals/  requests and limits, signing with nonce management, confirmation tracking
   workers/      leader election for background jobs
 contracts/      TestUSD, a minimal ERC-20 for local use, and its compiled runtime code (npm run contracts:build)
 drizzle/        SQL migrations, including the ledger invariants
+scripts/       webhook receiver example, xpub derivation, contract build
 test/           integration tests
 ```

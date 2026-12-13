@@ -155,3 +155,31 @@ Deposits count confirmations from the indexer's verified chain; withdrawals use 
 ## Not built: sweeping and cold storage
 
 Deposits stay on the users' deposit addresses, and withdrawals are paid from a separately funded hot wallet. A complete custodian also sweeps deposits into the hot wallet (for tokens that first requires sending gas to each deposit address, or using deposit contracts) and keeps most funds in cold storage, refilling the hot wallet in batches. The ledger already supports this: sweeps and refills move funds between the wallet's own addresses and do not change any user balance, only how `custody` is split.
+
+## Events: a transactional outbox, not "write, then publish"
+
+Writing to the database and then publishing to Kafka is two systems without a shared transaction: a crash between the two loses the event, and publishing first can announce a change that then rolls back. The outbox avoids both. The event is a row written in the same transaction as the change (a deposit credited, a withdrawal confirmed), and a separate relay publishes rows to Kafka and marks them. The database commit is the single point where both the change and its event become real.
+
+The relay polls every few hundred milliseconds. Change data capture (Debezium reading the write-ahead log) would cut the latency and the polling load, at the cost of running Kafka Connect; at this volume polling is simpler to run and to reason about.
+
+Events are published in outbox id order by a single relay (leader election as for the indexer). Ids are assigned at insert, not at commit, so two transactions committing in the opposite order can publish their events in the opposite order. That only matters for events of the same user written by concurrent transactions; each event carries the full current state of its deposit or withdrawal, so consumers apply the latest state they have seen rather than rely on exact order.
+
+## Delivery is at least once; consumers deduplicate
+
+There is no exactly-once delivery across a database, Kafka and an HTTP endpoint. Each hop can repeat: the relay can publish a batch again if it dies after Kafka's acknowledgement but before marking the rows, and the webhook consumer can deliver again if it dies after the HTTP call but before committing the offset. Every event has a stable id (it is also the `webhook-id`), so receivers keep a record of ids they have processed. The idempotent producer removes the duplicates its own retries would cause, but not the ones above.
+
+## Kafka client: @platformatic/kafka
+
+KafkaJS, the usual choice in Node.js, has not had a release since early 2023. Confluent's client wraps librdkafka, a native library, which makes the Alpine image and the build more fragile. `@platformatic/kafka` is pure TypeScript, maintained, supports idempotent producers and consumer groups, and is fast. The code touches it in one service (`KafkaService`), so swapping clients is a local change.
+
+## Webhook retries go through retry topics, not sleeps
+
+Kafka keeps a partition strictly ordered. A consumer that retried a failing delivery in place (sleep, try again) would hold every later event on that partition until the endpoint recovered, so one broken webhook would delay all deliveries. Instead a failed event is forwarded to a retry topic and the original offset is committed. Each retry topic has one delay (`retry.0` waits 5 s, `retry.1` 30 s, ...), so within a topic messages fall due in the order they arrive, and its consumer can simply wait for the head message's `not-before` time. After the last retry the event goes to a dead-letter topic with its attempt count and last error.
+
+The dead-letter topic is where a person looks: usually the operator's endpoint was down or rejecting requests. Re-driving parked events (reading the topic and re-publishing to the first retry topic) is a small tool I have not written yet; until then `rpk` can do it.
+
+Webhook delivery needs no leader: Kafka's consumer group spreads partitions across however many webhook workers run, and moves them when one dies.
+
+## Webhook signatures follow Standard Webhooks
+
+The signature is HMAC-SHA256 over `id.timestamp.body` with headers `webhook-id`, `webhook-timestamp` and `webhook-signature`, as in the Standard Webhooks spec, so operators can verify with an existing library. Signing the timestamp lets the receiver refuse requests older than a few minutes, which stops replays of a captured request. The signature header may carry several signatures, which is how a secret is rotated without downtime. `scripts/webhook-receiver.mjs` is a working receiver in about 40 lines.

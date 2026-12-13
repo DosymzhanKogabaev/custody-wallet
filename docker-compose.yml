@@ -10,6 +10,9 @@ x-app-env: &app-env
   RPC_URL: http://anvil:8545
   CONFIRMATIONS: '6'
   WITHDRAWAL_LIMITS: ETH:5000000000000000000:20000000000000000000,TUSD:10000000000:50000000000
+  KAFKA_BROKERS: redpanda:9092
+  WEBHOOK_URL: http://webhook-receiver:8080/webhooks
+  WEBHOOK_SECRET: &webhook-secret whsec_ZGV2LXdlYmhvb2stc2VjcmV0LWNoYW5nZS1tZS0wMTIzNDU=
   DEPOSIT_XPUB: xpub6CzSmYb2ky2T6fK413p1yEjCG4sjoCuzw6C37d3XAshNSLtD98gqqp6etTQ6S2YrhT6yR6WrezTBc2GnU1zA9uBftsVG5KPYaGXP51LWDRD # dev-only key, mnemonic in test/support/env.ts
 
 services:
@@ -69,6 +72,35 @@ services:
         condition: service_healthy
     restart: 'no'
 
+  # Kafka-compatible broker for events. Its port is published for rpk and local tools.
+  redpanda:
+    image: redpandadata/redpanda:v26.3.2
+    command:
+      - redpanda
+      - start
+      - --mode=dev-container
+      - --smp=1
+      - --memory=512M
+      - --kafka-addr=internal://0.0.0.0:9092,external://0.0.0.0:19092
+      - --advertise-kafka-addr=internal://redpanda:9092,external://localhost:19092
+    ports:
+      - '19092:19092'
+    healthcheck:
+      test: ['CMD-SHELL', "rpk cluster health | grep -E 'Healthy:.+true'"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+  # Plays the operator: verifies webhook signatures and prints each event once.
+  # Follow it with: docker compose logs -f webhook-receiver
+  webhook-receiver:
+    image: node:22-alpine
+    command: ['node', '/app/webhook-receiver.mjs']
+    environment:
+      WEBHOOK_SECRET: *webhook-secret
+    volumes:
+      - ./scripts/webhook-receiver.mjs:/app/webhook-receiver.mjs:ro
+
   # Migrations run once, as their own job, before any app process starts.
   migrate:
     build: .
@@ -98,7 +130,7 @@ services:
     environment:
       <<: *app-env
       NODE_ENV: production
-      WORKERS: indexer,withdrawals
+      WORKERS: indexer,withdrawals,outbox,webhooks
       # Dev hot wallet: account 1 of the dev mnemonic in test/support/env.ts. Funded by chain-setup.
       HOT_WALLET_PRIVATE_KEY: '0x8c6faaf190e607ff7e7551aca1cbc4a0b209d8c8cdb7e75d7bdf95e494c77b35'
     depends_on:
@@ -106,6 +138,8 @@ services:
         condition: service_completed_successfully
       chain-setup:
         condition: service_completed_successfully
+      redpanda:
+        condition: service_healthy
 
 volumes:
   postgres-data:

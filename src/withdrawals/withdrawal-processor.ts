@@ -17,6 +17,7 @@ import { AppConfig } from '../config/config.module.js';
 import { Database, DB, Transaction } from '../db/db.module.js';
 import { withdrawals } from '../db/schema.js';
 import { LedgerService } from '../ledger/ledger.service.js';
+import { OutboxService } from '../outbox/outbox.service.js';
 import { HOT_WALLET, HotWallet } from '../wallet/hot-wallet.js';
 import { LockNamespace } from '../workers/leader-lock.js';
 import { releaseHold, Withdrawal } from './withdrawals.service.js';
@@ -57,6 +58,7 @@ export class WithdrawalProcessor {
     private readonly config: AppConfig,
     private readonly ledger: LedgerService,
     private readonly assets: AssetsService,
+    private readonly outbox: OutboxService,
   ) {}
 
   private get chainId(): number {
@@ -262,11 +264,16 @@ export class WithdrawalProcessor {
       .orderBy(asc(withdrawals.nonce));
     for (const withdrawal of signed) {
       if (!(await this.send(withdrawal))) return;
-      const now = new Date();
-      await this.db
-        .update(withdrawals)
-        .set({ status: 'broadcast', lastBroadcastAt: now, updatedAt: now })
-        .where(and(eq(withdrawals.id, withdrawal.id), eq(withdrawals.status, 'signed')));
+      await this.db.transaction(async (tx) => {
+        const now = new Date();
+        const [sent] = await tx
+          .update(withdrawals)
+          .set({ status: 'broadcast', lastBroadcastAt: now, updatedAt: now })
+          .where(and(eq(withdrawals.id, withdrawal.id), eq(withdrawals.status, 'signed')))
+          .returning();
+        // Only the first time: a re-send after a crash finds the status already changed.
+        if (sent && !withdrawal.lastBroadcastAt) await this.outbox.withdrawal(tx, 'withdrawal.broadcast', sent);
+      });
     }
   }
 
@@ -367,7 +374,7 @@ export class WithdrawalProcessor {
         });
       }
       const now = new Date();
-      await tx
+      const [completed] = await tx
         .update(withdrawals)
         .set({
           status: succeeded ? 'confirmed' : 'failed',
@@ -377,7 +384,9 @@ export class WithdrawalProcessor {
           completedAt: now,
           updatedAt: now,
         })
-        .where(eq(withdrawals.id, id));
+        .where(eq(withdrawals.id, id))
+        .returning();
+      await this.outbox.withdrawal(tx, succeeded ? 'withdrawal.confirmed' : 'withdrawal.failed', completed!);
       const level = succeeded ? 'log' : 'warn';
       this.logger[level](`Withdrawal ${id} ${succeeded ? 'confirmed' : 'reverted'} in block ${receipt.blockNumber}`);
     });

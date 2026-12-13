@@ -13,6 +13,7 @@ import { AppConfig } from '../config/config.module.js';
 import { Database, DB, Transaction } from '../db/db.module.js';
 import { depositAddresses, ledgerAccounts, withdrawals } from '../db/schema.js';
 import { LedgerService } from '../ledger/ledger.service.js';
+import { OutboxService } from '../outbox/outbox.service.js';
 
 export type Withdrawal = typeof withdrawals.$inferSelect;
 
@@ -35,6 +36,7 @@ export class WithdrawalsService {
     @Inject(DB) private readonly db: Database,
     private readonly config: AppConfig,
     private readonly ledger: LedgerService,
+    private readonly outbox: OutboxService,
   ) {}
 
   /**
@@ -141,6 +143,7 @@ export class WithdrawalsService {
         .set({ status: 'cancelled', completedAt: new Date(), updatedAt: new Date() })
         .where(eq(withdrawals.id, id))
         .returning();
+      await this.outbox.withdrawal(tx, 'withdrawal.cancelled', cancelled!);
       return cancelled!;
     });
   }

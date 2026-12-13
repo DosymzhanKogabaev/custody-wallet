@@ -4,7 +4,7 @@ import { createWalletClient, http, parseEther, type Address, type Hex } from 'vi
 import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { AssetsService } from '../src/assets/assets.service.js';
-import { ledgerAccounts, withdrawals } from '../src/db/schema.js';
+import { ledgerAccounts, outboxEvents, withdrawals } from '../src/db/schema.js';
 import { LedgerService } from '../src/ledger/ledger.service.js';
 import { UsersService } from '../src/users/users.service.js';
 import { HOT_WALLET, type HotWallet } from '../src/wallet/hot-wallet.js';
@@ -286,6 +286,10 @@ describe('Withdrawals', () => {
       await processor.tick();
       const done = await t.db.select().from(withdrawals);
       expect(done.every((row) => row.status === 'confirmed')).toBe(true);
+      // The re-send after the second crash did not announce the withdrawals again.
+      const announced = await t.db.select({ type: outboxEvents.type }).from(outboxEvents);
+      expect(announced.filter((event) => event.type === 'withdrawal.broadcast')).toHaveLength(3);
+      expect(announced.filter((event) => event.type === 'withdrawal.confirmed')).toHaveLength(3);
       expect(await balances('alice', 'ETH')).toEqual({ available: parseEther('2.4'), held: 0n });
       await assertLedgerConsistent(t.db);
     });

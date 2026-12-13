@@ -297,3 +297,29 @@ export const withdrawals = pgTable(
     ),
   ],
 );
+
+/**
+ * Transactional outbox. An event row is written in the same transaction as the
+ * change it describes, so there is never a change without its event or an event
+ * without its change. The relay publishes rows to Kafka in id order and marks them.
+ */
+export const outboxEvents = pgTable(
+  'outbox_events',
+  {
+    id: bigserial('id', { mode: 'number' }).primaryKey(),
+    /** The id consumers deduplicate by; also the webhook-id. */
+    eventId: uuid('event_id').notNull().unique('outbox_events_event_id_uq'),
+    type: text('type').notNull(),
+    /** Kafka message key: one user's events stay in order on one partition. */
+    key: text('key').notNull(),
+    /** The full event envelope as published. */
+    payload: jsonb('payload').$type<Record<string, unknown>>().notNull(),
+    createdAt: createdAt(),
+    publishedAt: timestamp('published_at', { withTimezone: true }),
+  },
+  (t) => [
+    index('outbox_events_unpublished_idx')
+      .on(t.id)
+      .where(sql`${t.publishedAt} IS NULL`),
+  ],
+);

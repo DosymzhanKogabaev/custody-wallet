@@ -7,6 +7,7 @@ import { AppConfig } from '../config/config.module.js';
 import { Database, DB } from '../db/db.module.js';
 import { chainBlocks, depositAddresses, deposits, indexerState } from '../db/schema.js';
 import { LedgerService } from '../ledger/ledger.service.js';
+import { OutboxService } from '../outbox/outbox.service.js';
 import { BlockScanner, ChainBlock, ChainMovedError } from './block-scanner.js';
 
 /**
@@ -43,6 +44,7 @@ export class DepositIndexer {
     private readonly scanner: BlockScanner,
     private readonly ledger: LedgerService,
     private readonly assets: AssetsService,
+    private readonly outbox: OutboxService,
   ) {}
 
   private get chainId(): number {
@@ -151,7 +153,7 @@ export class DepositIndexer {
       if (!stored) return;
 
       if (transfers.length > 0) {
-        await tx
+        const detected = await tx
           .insert(deposits)
           .values(
             transfers.map((transfer) => ({
@@ -170,7 +172,11 @@ export class DepositIndexer {
                   : ('pending' as const),
             })),
           )
-          .onConflictDoNothing();
+          .onConflictDoNothing()
+          .returning();
+        for (const deposit of detected) {
+          await this.outbox.deposit(tx, 'deposit.detected', deposit);
+        }
         this.logger.log(`Block ${block.number}: ${transfers.length} deposit(s) detected`);
       }
 
@@ -243,7 +249,10 @@ export class DepositIndexer {
             inArray(deposits.status, ['pending', 'below_minimum']),
           ),
         )
-        .returning({ id: deposits.id });
+        .returning();
+      for (const deposit of orphaned) {
+        await this.outbox.deposit(tx, 'deposit.orphaned', deposit);
+      }
       await tx.delete(chainBlocks).where(and(eq(chainBlocks.chainId, this.chainId), gt(chainBlocks.number, from)));
       this.logger.warn(
         `Reorg: rewound ${tip.number - from} block(s) to ${from}, ${orphaned.length} pending deposit(s) orphaned`,
@@ -299,10 +308,12 @@ export class DepositIndexer {
         ],
       });
       const now = new Date();
-      await tx
+      const [credited] = await tx
         .update(deposits)
         .set({ status: 'credited', ledgerTransactionId: posted.transactionId, creditedAt: now, updatedAt: now })
-        .where(eq(deposits.id, deposit.id));
+        .where(eq(deposits.id, deposit.id))
+        .returning();
+      await this.outbox.deposit(tx, 'deposit.credited', credited!);
       const asset = this.assets.getById(deposit.assetId);
       this.logger.log(
         `Credited deposit ${deposit.id}: ${deposit.amount} ${asset.symbol} base units (tx ${deposit.txHash})`,

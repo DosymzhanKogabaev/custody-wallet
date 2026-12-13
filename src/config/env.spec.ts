@@ -38,6 +38,14 @@ describe('loadEnv', () => {
     expect(env.WITHDRAWAL_LIMITS.has('TUSD')).toBe(false);
   });
 
+  it('parses Kafka and webhook settings with defaults', () => {
+    const env = loadEnv({ ...base, KAFKA_BROKERS: 'a:9092, b:9092' });
+    expect(env.KAFKA_BROKERS).toEqual(['a:9092', 'b:9092']);
+    expect(env.KAFKA_TOPIC_PREFIX).toBe('wallet');
+    expect(env.WEBHOOK_RETRY_DELAYS_MS).toEqual([5_000, 30_000, 300_000]);
+    expect(loadEnv({ ...base, WEBHOOK_RETRY_DELAYS_MS: '100, 200' }).WEBHOOK_RETRY_DELAYS_MS).toEqual([100, 200]);
+  });
+
   it('parses the worker list', () => {
     expect(loadEnv({ ...base, WORKERS: ' indexer ' }).WORKERS).toEqual(['indexer']);
   });
@@ -55,6 +63,11 @@ describe('loadEnv', () => {
     ['a per-withdrawal limit above the daily one', { WITHDRAWAL_LIMITS: 'ETH:11:10' }],
     ['the withdrawals worker without a hot wallet key', { WORKERS: 'withdrawals' }],
     ['a malformed hot wallet key', { HOT_WALLET_PRIVATE_KEY: '0x1234' }],
+    ['the outbox worker without brokers', { WORKERS: 'outbox' }],
+    ['the webhooks worker without a URL and secret', { WORKERS: 'webhooks', KAFKA_BROKERS: 'a:9092' }],
+    ['a webhook secret without the whsec_ prefix', { WEBHOOK_SECRET: 'c2VjcmV0LXNlY3JldC1zZWNyZXQtc2VjcmV0' }],
+    ['a broker without a port', { KAFKA_BROKERS: 'localhost' }],
+    ['an empty retry schedule', { WEBHOOK_RETRY_DELAYS_MS: '' }],
   ])('rejects %s', (_name, override) => {
     expect(() => loadEnv({ ...base, ...override })).toThrow(/Invalid environment/);
   });

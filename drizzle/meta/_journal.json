@@ -29,6 +29,13 @@
       "when": 1797149187094,
       "tag": "0003_withdrawals",
       "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "7",
+      "when": 1797151635646,
+      "tag": "0004_outbox",
+      "breakpoints": true
     }
   ]
 }

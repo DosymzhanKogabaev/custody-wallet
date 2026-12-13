@@ -19,6 +19,13 @@ const defaults: Record<string, string> = {
   // Dev hot wallet: account 1 (m/44'/60'/1'/0/0) of the dev mnemonic above.
   HOT_WALLET_PRIVATE_KEY: '0x8c6faaf190e607ff7e7551aca1cbc4a0b209d8c8cdb7e75d7bdf95e494c77b35',
   WITHDRAWAL_REBROADCAST_MS: '1000',
+  KAFKA_BROKERS: 'localhost:59092',
+  // Each run gets fresh topics and consumer groups, so leftovers of an earlier run are never read.
+  KAFKA_TOPIC_PREFIX: `test-${Date.now()}`,
+  OUTBOX_POLL_INTERVAL_MS: '50',
+  WEBHOOK_SECRET: 'whsec_dGVzdC13ZWJob29rLXNlY3JldC0wMTIzNDU2Nzg5YWJjZGVm',
+  WEBHOOK_TIMEOUT_MS: '2000',
+  WEBHOOK_RETRY_DELAYS_MS: '200,400',
   DEPOSIT_XPUB:
     'xpub6CzSmYb2ky2T6fK413p1yEjCG4sjoCuzw6C37d3XAshNSLtD98gqqp6etTQ6S2YrhT6yR6WrezTBc2GnU1zA9uBftsVG5KPYaGXP51LWDRD',
 };

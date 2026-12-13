@@ -51,7 +51,7 @@ const tokens = z
   });
 
 /** Background jobs this process runs. API replicas run none; one worker deployment runs them. */
-export const WORKER_NAMES = ['indexer', 'withdrawals'] as const;
+export const WORKER_NAMES = ['indexer', 'withdrawals', 'outbox', 'webhooks'] as const;
 export type WorkerName = (typeof WORKER_NAMES)[number];
 
 const workers = z
@@ -64,6 +64,16 @@ const workers = z
       .filter(Boolean),
   )
   .pipe(z.array(z.enum(WORKER_NAMES)));
+
+const commaList = z
+  .string()
+  .default('')
+  .transform((raw) =>
+    raw
+      .split(',')
+      .map((part) => part.trim())
+      .filter(Boolean),
+  );
 
 export interface WithdrawalLimit {
   maxPerTransaction: bigint;
@@ -149,6 +159,38 @@ export const envSchema = z
       .optional(),
     /** A broadcast withdrawal with no receipt after this long is sent to the node again. */
     WITHDRAWAL_REBROADCAST_MS: z.coerce.number().int().min(1000).default(60_000),
+
+    /** Kafka bootstrap brokers, `host:port` comma-separated. Needed by the outbox and webhooks workers. */
+    KAFKA_BROKERS: commaList.pipe(z.array(z.string().regex(/^[\w.-]+:\d+$/, 'must be host:port'))),
+    /** Topics are `<prefix>.events`, `<prefix>.webhooks.retry.<n>` and `<prefix>.webhooks.dlq`. */
+    KAFKA_TOPIC_PREFIX: z
+      .string()
+      .regex(/^[a-z0-9][a-z0-9._-]{0,100}$/)
+      .default('wallet'),
+    OUTBOX_POLL_INTERVAL_MS: z.coerce.number().int().min(10).default(500),
+
+    /** The operator's endpoint for event notifications. */
+    WEBHOOK_URL: z.url({ protocol: /^https?$/ }).optional(),
+    /** `whsec_` followed by a base64 key, as in the Standard Webhooks spec. */
+    WEBHOOK_SECRET: z
+      .string()
+      .regex(/^whsec_[A-Za-z0-9+/]{32,}={0,2}$/, 'must be whsec_ followed by at least 24 bytes in base64')
+      .optional(),
+    WEBHOOK_TIMEOUT_MS: z.coerce.number().int().min(100).default(5_000),
+    /**
+     * Wait before each redelivery of a failed webhook. With `5000,30000,300000` an
+     * event is tried four times over about six minutes, then parked in the dead-letter topic.
+     */
+    WEBHOOK_RETRY_DELAYS_MS: z
+      .string()
+      .default('5000,30000,300000')
+      .transform((raw) => raw.split(',').map((part) => part.trim()))
+      .pipe(
+        z
+          .array(z.string().regex(/^\d+$/).transform(Number).pipe(z.number().int().min(10)))
+          .min(1)
+          .max(10),
+      ),
   })
   .refine((env) => env.MAX_REORG_DEPTH >= env.CONFIRMATIONS, {
     message: 'MAX_REORG_DEPTH must be at least CONFIRMATIONS',
@@ -161,6 +203,15 @@ export const envSchema = z
       ),
     { message: 'WITHDRAWAL_LIMITS names an asset that is not configured', path: ['WITHDRAWAL_LIMITS'] },
   )
+  .refine(
+    (env) =>
+      !env.WORKERS.some((worker) => worker === 'outbox' || worker === 'webhooks') || env.KAFKA_BROKERS.length > 0,
+    { message: 'the outbox and webhooks workers need KAFKA_BROKERS', path: ['KAFKA_BROKERS'] },
+  )
+  .refine((env) => !env.WORKERS.includes('webhooks') || (env.WEBHOOK_URL && env.WEBHOOK_SECRET), {
+    message: 'the webhooks worker needs WEBHOOK_URL and WEBHOOK_SECRET',
+    path: ['WEBHOOK_URL'],
+  })
   .refine((env) => !env.WORKERS.includes('withdrawals') || env.HOT_WALLET_PRIVATE_KEY, {
     message: 'the withdrawals worker needs HOT_WALLET_PRIVATE_KEY',
     path: ['HOT_WALLET_PRIVATE_KEY'],

@@ -6,6 +6,7 @@ import { errorMessage, sleep } from '../common/sleep.js';
 export const LockNamespace = {
   indexer: 727_100,
   withdrawals: 727_101,
+  outbox: 727_103,
   /** Transaction-scoped lock around nonce allocation. */
   nonces: 727_102,
 } as const;

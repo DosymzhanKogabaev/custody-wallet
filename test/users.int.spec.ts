@@ -42,6 +42,22 @@ describe('Users API (HTTP)', () => {
     });
   });
 
+  it('keeps the request id the caller or nginx sent, and makes one otherwise', async () => {
+    const given = await request('GET', '/v1/assets', { ...auth(), 'x-request-id': 'trace-123' });
+    expect(given.headers['x-request-id']).toBe('trace-123');
+    // Even a rejected request carries it, so a failure can be traced too.
+    const rejected = await request('GET', '/v1/assets', { 'x-request-id': 'trace-456' });
+    expect(rejected.headers['x-request-id']).toBe('trace-456');
+
+    const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+    expect((await request('GET', '/v1/assets')).headers['x-request-id']).toMatch(uuid);
+    // Nothing that could smuggle a line break or a huge value into the logs.
+    for (const unsafe of ['x'.repeat(129), 'a b', 'a\u0000b']) {
+      const response = await request('GET', '/v1/assets', { ...auth(), 'x-request-id': unsafe });
+      expect(response.headers['x-request-id']).toMatch(uuid);
+    }
+  });
+
   it('lists the configured assets', async () => {
     const response = await request('GET', '/v1/assets');
     expect(response.json().data).toEqual([

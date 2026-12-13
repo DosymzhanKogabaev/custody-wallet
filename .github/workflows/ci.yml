@@ -14,11 +14,13 @@ jobs:
         with:
           node-version: 22
           cache: npm
-      # PostgreSQL and Anvil, from the same file developers use.
+      # PostgreSQL, Anvil and Redpanda, from the same file developers use.
       - run: docker compose -f docker-compose.test.yml up -d --wait
       - run: npm ci
       - run: npm run lint
       - run: npm run typecheck
       - run: npm test
       - run: npm run test:int
+      # Alert rule unit tests (promtool) and the nginx config.
+      - run: npm run test:ops
       - run: docker build -t custody-wallet .

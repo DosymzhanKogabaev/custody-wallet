@@ -1,0 +1,132 @@
+# Alerts on what users and the operator would notice first (deposits late,
+# withdrawals stuck, webhooks undelivered), plus the few causes that need a
+# person at once. State gauges come from every process, so rules take max().
+# Unit tests: alerts.test.yml, run with `npm run test:ops`.
+
+groups:
+  - name: wallet.availability
+    rules:
+      - alert: NoApiReplicaUp
+        expr: (count(up{job="wallet-api"} == 1) or vector(0)) < 1
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: No API replica is answering scrapes.
+
+      - alert: WorkerDown
+        expr: (count(up{job="wallet-worker"} == 1) or vector(0)) < 1
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: No worker is up. Deposits, withdrawals and webhooks are all stopped.
+
+      - alert: NoLeader
+        expr: sum by (role) (wallet_leader) == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: No process holds the {{ $labels.role }} leader lock, so that job is not running.
+
+      - alert: DependencyUnreachable
+        expr: max by (dependency) (wallet_dependency_up) == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: No process can read the {{ $labels.dependency }}.
+
+  - name: wallet.deposits
+    rules:
+      - alert: IndexerHalted
+        expr: max(wallet_indexer_halted) == 1
+        labels:
+          severity: critical
+        annotations:
+          summary: The deposit indexer stopped itself after a reorg deeper than the confirmation depth.
+          description: No deposits are credited until an operator investigates and clears indexer_state.
+
+      - alert: IndexerLagging
+        expr: max(wallet_chain_head_block) - max(wallet_indexer_block) > 20
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: The indexer is {{ $value }} blocks behind the node; deposits are credited late.
+
+      - alert: ChainHeadStalled
+        expr: max(wallet_chain_head_block) <= max(wallet_chain_head_block offset 3m)
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: The node has reported no new block for 5 minutes; it is likely out of sync.
+
+  - name: wallet.withdrawals
+    rules:
+      - alert: WithdrawalsStuck
+        expr: max(wallet_withdrawals_oldest_open_age_seconds) > 900
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: A withdrawal has been open for more than 15 minutes.
+
+      - alert: HotWalletCannotCoverWithdrawals
+        expr: max by (asset) (wallet_withdrawals_queued_amount) > max by (asset) (wallet_hot_wallet_balance)
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: Queued {{ $labels.asset }} withdrawals exceed the hot wallet balance; top it up from cold storage.
+
+  - name: wallet.events
+    rules:
+      - alert: OutboxBacklog
+        expr: max(wallet_outbox_oldest_unpublished_age_seconds) > 60
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: Events are not reaching Kafka; the oldest has waited {{ $value | humanizeDuration }}.
+
+      - alert: WebhookDeadLettered
+        expr: sum(increase(wallet_webhook_deliveries_total{result="dead_lettered"}[15m])) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: Webhooks failed every retry and were parked in the dead-letter topic.
+
+      - alert: WebhooksFailing
+        expr: |
+          sum(rate(wallet_webhook_deliveries_total{result!="delivered"}[10m]))
+            / sum(rate(wallet_webhook_deliveries_total[10m])) > 0.5
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: Most webhook deliveries fail; the operator endpoint is likely down.
+
+  - name: wallet.api
+    rules:
+      - alert: ApiErrors
+        expr: |
+          sum(rate(wallet_http_request_duration_seconds_count{status=~"5.."}[5m]))
+            / sum(rate(wallet_http_request_duration_seconds_count[5m])) > 0.05
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: More than 5% of API requests fail with a 5xx.
+
+      - alert: ApiSlow
+        expr: |
+          histogram_quantile(0.99,
+            sum by (le) (rate(wallet_http_request_duration_seconds_bucket{route!="/metrics"}[5m]))) > 1
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: The slowest 1% of API requests take more than a second.

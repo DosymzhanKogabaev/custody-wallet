@@ -20,6 +20,8 @@ export interface LeaderOptions {
   retryMs?: number;
   /** How often the leader checks that its lock connection is alive. */
   heartbeatMs?: number;
+  /** Told when this process gains or loses leadership, e.g. to export it as a metric. */
+  onChange?: (leader: boolean) => void;
 }
 
 export interface Leadership {
@@ -45,15 +47,18 @@ export async function runAsLeader(
 ): Promise<void> {
   const logger = new Logger(`Leader:${options.name}`);
   const retryMs = options.retryMs ?? 5_000;
+  options.onChange?.(false);
   while (!stop.aborted) {
     const lock = await acquire(options, retryMs, stop, logger);
     if (!lock) return;
     logger.log('Acquired leadership');
+    options.onChange?.(true);
     try {
       await work({ signal: lock.signal });
     } catch (error) {
       logger.error(`Stopped after an error: ${errorMessage(error)}`);
     } finally {
+      options.onChange?.(false);
       await lock.release();
     }
     await sleep(retryMs, stop);

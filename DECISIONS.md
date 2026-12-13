@@ -183,3 +183,35 @@ Webhook delivery needs no leader: Kafka's consumer group spreads partitions acro
 ## Webhook signatures follow Standard Webhooks
 
 The signature is HMAC-SHA256 over `id.timestamp.body` with headers `webhook-id`, `webhook-timestamp` and `webhook-signature`, as in the Standard Webhooks spec, so operators can verify with an existing library. Signing the timestamp lets the receiver refuse requests older than a few minutes, which stops replays of a captured request. The signature header may carry several signatures, which is how a secret is rotated without downtime. `scripts/webhook-receiver.mjs` is a working receiver in about 40 lines.
+
+## Metrics: wallet state is read at scrape time
+
+Counters of things that happen (requests, webhook deliveries, published events) live in the process that does them. The state of the wallet (indexer position, open withdrawals, outbox backlog, hot wallet balance) is read from the database and the node when Prometheus scrapes. Kept in memory, it would belong to whichever process is leader, go stale on a standby, and reset on restart; read from the source of truth, every process reports the same numbers and the alert rules simply take `max()`. The cost is a handful of indexed queries per scrape.
+
+Each scrape builds these gauges in a fresh registry. A dependency that cannot be read then leaves its gauges out rather than reporting the last value or a zero; a zero indexed block would read as an indexer thousands of blocks behind. `wallet_dependency_up` says which source failed.
+
+HTTP metrics are labelled by route pattern (`/v1/users/:externalId`), never by URL, or every user would become a time series. Amounts are exported in whole units as floats: precise enough to compare a balance with a threshold, and never used for accounting, which stays in the ledger in integers.
+
+`/metrics` needs no API key, like the health checks. nginx does not route it; Prometheus reaches each process on the internal network. In production it would go on a separate port or behind a network policy.
+
+## Alerts start from symptoms
+
+The first alerts are on what a user or the operator would notice: deposits credited late (indexer lag), a withdrawal open for 15 minutes, queued withdrawals larger than the hot wallet balance, events not reaching Kafka, webhooks dead-lettered, API errors and latency. These fire whatever the cause. Alerts on causes are kept to those that need a person at once and that the symptoms would report too late or not at all: the indexer halted after a deep reorg (deposits stop, by design, until someone looks), a background job without a leader, a node that stopped producing blocks.
+
+Each rule has a `for:` long enough to ride out a restart. The rules have unit tests (`promtool test rules`) that feed sample series and expect exact alerts, including that a small lag does not fire and that a balance gauge reported by two processes is not counted twice. Counters with labels are created at 0 on start, because Prometheus cannot see an increase from a missing series to 1, and the first dead-lettered webhook would not alert.
+
+There is no Alertmanager in the local stack: routing alerts to a pager or chat is a property of the deployment, not of the service.
+
+## Load balancing: nginx with passive health checks
+
+API replicas are stateless, so any of them can serve any request. nginx resolves the `api` service name through Docker's DNS and re-resolves it every few seconds, so scaling needs no config change. Open-source nginx has no active health checks; it notices a bad replica when a request to it fails, and then retries on the other replica, but only if the retry is safe. nginx retries a POST only if it never reached a replica, while GET and PUT (a user upsert) may be retried after a 502 or 503. A POST that failed after reaching a replica surfaces to the operator, who can retry it: withdrawal requests require an `Idempotency-Key` for exactly this.
+
+Restarting replicas under load showed two things. A replica that is shutting down answers some requests with 502, which nginx retries elsewhere. A replica that has stopped leaves an address that nothing answers on, so nginx waited out its 2-second connect timeout before trying the other replica. Inside one network a connection takes well under a millisecond, so the connect timeout is now 500 ms; the slowest request during a restart went from 2 s to 0.5 s, with no failed requests either way. On Kubernetes, readiness probes and a short pre-stop delay take the replica out of rotation before it stops, which removes both effects.
+
+## Rate limiting at the edge
+
+The limit is in nginx, in front of the replicas, so all of them share one budget; a limit inside each replica would multiply with the number of replicas unless they shared a store such as Redis. It is per client address and applies before authentication, so requests with made-up API keys cannot dodge it. The API has one operator as its client; the limit protects the service from a runaway loop on the operator's side more than from strangers. Behind a cloud load balancer the client address comes from `X-Forwarded-For` through nginx's real-IP module.
+
+## Request ids are assigned by Fastify
+
+With nestjs-pino on Fastify, the id on log lines is Fastify's own request id; a `genReqId` given to pino-http is ignored. The first version set it there, so an incoming `X-Request-Id` was silently replaced by `req-1`, `req-2` and so on. It showed up only when nginx started sending ids. Fastify now takes the incoming id when it is a short token (letters, digits, `.`, `:`, `-`, `_`, so nothing can inject a line break into logs) and otherwise makes a UUID, and the API returns it in the response.

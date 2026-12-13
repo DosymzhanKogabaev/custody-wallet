@@ -3,6 +3,7 @@ import type { Message } from '@platformatic/kafka';
 import { errorMessage, sleep } from '../common/sleep.js';
 import { AppConfig } from '../config/config.module.js';
 import { KafkaService } from '../kafka/kafka.service.js';
+import { MetricsService } from '../metrics/metrics.service.js';
 import { signWebhook } from './signature.js';
 
 type StringMessage = Message<string, string, string, string>;
@@ -33,6 +34,7 @@ export class WebhookDispatcher {
   constructor(
     private readonly config: AppConfig,
     private readonly kafka: KafkaService,
+    private readonly metrics: MetricsService,
   ) {}
 
   async run(signal: AbortSignal): Promise<void> {
@@ -89,8 +91,13 @@ export class WebhookDispatcher {
     }
 
     const eventId = headers.get('event-id') ?? '';
+    const stopTimer = this.metrics.webhookDuration.startTimer();
     const failure = await this.deliver(eventId, message.value);
-    if (!failure) return;
+    stopTimer();
+    if (!failure) {
+      this.metrics.webhookDeliveries.inc({ result: 'delivered' });
+      return;
+    }
 
     const failed = attempts + 1;
     const delays = this.config.env.WEBHOOK_RETRY_DELAYS_MS;
@@ -106,6 +113,7 @@ export class WebhookDispatcher {
     await this.kafka.producer().send({
       messages: [{ topic: next, key: message.key, value: message.value, headers: forwarded }],
     });
+    this.metrics.webhookDeliveries.inc({ result: next === deadLetter ? 'dead_lettered' : 'retried' });
     const log = next === deadLetter ? 'error' : 'warn';
     this.logger[log](`Webhook ${eventId} failed (attempt ${failed}): ${failure}; moved to ${next}`);
   }

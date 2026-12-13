@@ -1,0 +1,196 @@
+# promtool unit tests for alerts.yml: given these series, these alerts fire.
+# npm run test:alerts
+
+rule_files:
+  - alerts.yml
+
+evaluation_interval: 1m
+
+tests:
+  - name: the indexer halts
+    interval: 1m
+    input_series:
+      - series: 'wallet_indexer_halted{job="wallet-worker"}'
+        values: '0 0 1 1'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: IndexerHalted
+        exp_alerts: []
+      - eval_time: 2m
+        alertname: IndexerHalted
+        exp_alerts:
+          - exp_labels: { severity: critical }
+            exp_annotations:
+              summary: The deposit indexer stopped itself after a reorg deeper than the confirmation depth.
+              description: No deposits are credited until an operator investigates and clears indexer_state.
+
+  - name: the indexer falls behind, and a small lag is tolerated
+    interval: 1m
+    input_series:
+      # Every process reports the same head; the rule must not add them up.
+      - series: 'wallet_chain_head_block{job="wallet-api",instance="api-1"}'
+        values: '100+1x10'
+      - series: 'wallet_chain_head_block{job="wallet-worker",instance="worker"}'
+        values: '100+1x10'
+      - series: 'wallet_indexer_block{job="wallet-worker",instance="worker"}'
+        values: '70+1x10'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: IndexerLagging
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: IndexerLagging
+        exp_alerts:
+          - exp_labels: { severity: warning }
+            exp_annotations:
+              summary: The indexer is 30 blocks behind the node; deposits are credited late.
+
+  - name: a lag within the threshold does not alert
+    interval: 1m
+    input_series:
+      - series: 'wallet_chain_head_block{job="wallet-worker"}'
+        values: '100+1x10'
+      - series: 'wallet_indexer_block{job="wallet-worker"}'
+        values: '95+1x10'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: IndexerLagging
+        exp_alerts: []
+
+  - name: the node stops producing blocks
+    interval: 1m
+    input_series:
+      - series: 'wallet_chain_head_block{job="wallet-worker"}'
+        values: '100+1x5 105x10'
+    alert_rule_test:
+      - eval_time: 7m
+        alertname: ChainHeadStalled
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: ChainHeadStalled
+        exp_alerts:
+          - exp_labels: { severity: critical }
+            exp_annotations:
+              summary: The node has reported no new block for 5 minutes; it is likely out of sync.
+
+  - name: queued withdrawals exceed the hot wallet balance, for one asset only
+    interval: 1m
+    input_series:
+      - series: 'wallet_withdrawals_queued_amount{asset="ETH",instance="api-1"}'
+        values: '1.75x10'
+      - series: 'wallet_withdrawals_queued_amount{asset="ETH",instance="worker"}'
+        values: '1.75x10'
+      - series: 'wallet_hot_wallet_balance{asset="ETH",instance="worker"}'
+        values: '0.5x10'
+      - series: 'wallet_withdrawals_queued_amount{asset="TUSD",instance="worker"}'
+        values: '250x10'
+      - series: 'wallet_hot_wallet_balance{asset="TUSD",instance="worker"}'
+        values: '1000x10'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: HotWalletCannotCoverWithdrawals
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: HotWalletCannotCoverWithdrawals
+        exp_alerts:
+          - exp_labels: { severity: critical, asset: ETH }
+            exp_annotations:
+              summary: Queued ETH withdrawals exceed the hot wallet balance; top it up from cold storage.
+
+  - name: one role has no leader
+    interval: 1m
+    input_series:
+      - series: 'wallet_leader{role="indexer",instance="worker-1"}'
+        values: '1x5'
+      - series: 'wallet_leader{role="indexer",instance="worker-2"}'
+        values: '0x5'
+      - series: 'wallet_leader{role="withdrawals",instance="worker-1"}'
+        values: '0x5'
+      - series: 'wallet_leader{role="withdrawals",instance="worker-2"}'
+        values: '0x5'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: NoLeader
+        exp_alerts:
+          - exp_labels: { severity: critical, role: withdrawals }
+            exp_annotations:
+              summary: No process holds the withdrawals leader lock, so that job is not running.
+
+  - name: the worker stops answering
+    interval: 1m
+    input_series:
+      - series: 'up{job="wallet-worker",instance="worker:3000"}'
+        values: '1 1 0 0 0'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: WorkerDown
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: WorkerDown
+        exp_alerts:
+          - exp_labels: { severity: critical }
+            exp_annotations:
+              summary: No worker is up. Deposits, withdrawals and webhooks are all stopped.
+
+  - name: every API replica is gone from service discovery
+    interval: 1m
+    input_series:
+      - series: 'up{job="wallet-api",instance="10.0.0.5:3000"}'
+        values: '1 1 _ _ _'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: NoApiReplicaUp
+        exp_alerts: []
+      - eval_time: 8m
+        alertname: NoApiReplicaUp
+        exp_alerts:
+          - exp_labels: { severity: critical }
+            exp_annotations:
+              summary: No API replica is answering scrapes.
+
+  - name: a webhook is dead-lettered
+    interval: 1m
+    input_series:
+      - series: 'wallet_webhook_deliveries_total{result="dead_lettered",instance="worker"}'
+        values: '0 0 0 1 1 1'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: WebhookDeadLettered
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: WebhookDeadLettered
+        exp_alerts:
+          - exp_labels: { severity: warning }
+            exp_annotations:
+              summary: Webhooks failed every retry and were parked in the dead-letter topic.
+
+  - name: events stop reaching Kafka
+    interval: 1m
+    input_series:
+      - series: 'wallet_outbox_oldest_unpublished_age_seconds{instance="worker"}'
+        values: '0 0 70 130 190 250 310'
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: OutboxBacklog
+        exp_alerts: []
+      - eval_time: 4m
+        alertname: OutboxBacklog
+        exp_alerts:
+          - exp_labels: { severity: warning }
+            exp_annotations:
+              summary: Events are not reaching Kafka; the oldest has waited 3m 10s.
+
+  - name: the API fails too many requests
+    interval: 1m
+    input_series:
+      - series: 'wallet_http_request_duration_seconds_count{route="/v1/users/:externalId",status="200",instance="api-1"}'
+        values: '0+100x20'
+      - series: 'wallet_http_request_duration_seconds_count{route="/v1/users/:externalId",status="500",instance="api-1"}'
+        values: '0+10x20'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: ApiErrors
+        exp_alerts:
+          - exp_labels: { severity: warning }
+            exp_annotations:
+              summary: More than 5% of API requests fail with a 5xx.

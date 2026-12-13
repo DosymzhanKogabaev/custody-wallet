@@ -1,5 +1,6 @@
 import { BeforeApplicationShutdown, Injectable, OnApplicationBootstrap } from '@nestjs/common';
 import { AppConfig } from '../config/config.module.js';
+import { MetricsService } from '../metrics/metrics.service.js';
 import { LockNamespace, runAsLeader } from '../workers/leader-lock.js';
 import { WithdrawalProcessor } from './withdrawal-processor.js';
 
@@ -11,6 +12,7 @@ export class WithdrawalsWorker implements OnApplicationBootstrap, BeforeApplicat
 
   constructor(
     private readonly config: AppConfig,
+    private readonly metrics: MetricsService,
     private readonly processor: WithdrawalProcessor,
   ) {}
 
@@ -18,7 +20,12 @@ export class WithdrawalsWorker implements OnApplicationBootstrap, BeforeApplicat
     const { env } = this.config;
     if (!env.WORKERS.includes('withdrawals')) return;
     this.running = runAsLeader(
-      { name: 'withdrawals', databaseUrl: env.DATABASE_URL, lockKey: [LockNamespace.withdrawals, env.CHAIN_ID] },
+      {
+        name: 'withdrawals',
+        databaseUrl: env.DATABASE_URL,
+        lockKey: [LockNamespace.withdrawals, env.CHAIN_ID],
+        onChange: (leader) => this.metrics.leader.set({ role: 'withdrawals' }, leader ? 1 : 0),
+      },
       this.stop.signal,
       ({ signal }) => this.processor.run(signal),
     );

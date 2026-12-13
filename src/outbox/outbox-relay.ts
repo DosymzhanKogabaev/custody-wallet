@@ -5,6 +5,7 @@ import { AppConfig } from '../config/config.module.js';
 import { Database, DB } from '../db/db.module.js';
 import { outboxEvents } from '../db/schema.js';
 import { KafkaService } from '../kafka/kafka.service.js';
+import { MetricsService } from '../metrics/metrics.service.js';
 
 const BATCH = 500;
 const RETENTION = sql`interval '7 days'`;
@@ -25,6 +26,7 @@ export class OutboxRelay {
     @Inject(DB) private readonly db: Database,
     private readonly config: AppConfig,
     private readonly kafka: KafkaService,
+    private readonly metrics: MetricsService,
   ) {}
 
   async run(signal: AbortSignal): Promise<void> {
@@ -73,6 +75,7 @@ export class OutboxRelay {
         ),
       );
 
+    for (const row of rows) this.metrics.eventsPublished.inc({ type: row.type });
     if (++this.batches % 100 === 0) await this.prune();
     return rows.length;
   }

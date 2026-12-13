@@ -44,6 +44,27 @@ describe('runAsLeader (PostgreSQL advisory lock)', () => {
     await b;
   });
 
+  it('reports when a process gains and loses leadership, for the leader metric', async () => {
+    const shared = options('reported');
+    const changes: string[] = [];
+    const hold = ({ signal }: { signal: AbortSignal }) =>
+      new Promise<void>((resolve) => signal.addEventListener('abort', () => resolve(), { once: true }));
+    const stopA = new AbortController();
+    const stopB = new AbortController();
+
+    const a = runAsLeader({ ...shared, onChange: (leader) => changes.push(`a ${leader}`) }, stopA.signal, hold);
+    await waitFor(() => changes.includes('a true'));
+    const b = runAsLeader({ ...shared, onChange: (leader) => changes.push(`b ${leader}`) }, stopB.signal, hold);
+    await waitFor(() => changes.includes('b false'));
+    stopA.abort();
+    await a;
+    await waitFor(() => changes.includes('b true'));
+    stopB.abort();
+    await b;
+
+    expect(changes).toEqual(['a false', 'a true', 'b false', 'a false', 'b true', 'b false']);
+  });
+
   it('retries after the work fails, keeping leadership available to others', async () => {
     const stop = new AbortController();
     let attempts = 0;

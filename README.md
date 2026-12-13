@@ -2,7 +2,29 @@
 
 A custodial wallet backend for EVM chains, built the way a casino, exchange or payment app would need one: every user gets a deposit address, on-chain deposits are credited only after enough confirmations and survive chain reorganisations, balances live in a double-entry ledger that cannot be overdrawn, and the operator is notified of every change through Kafka and signed webhooks.
 
-**Stack:** Node.js 22, TypeScript, NestJS 12 on Fastify, PostgreSQL 17 with Drizzle ORM, viem, Kafka (Redpanda locally), Docker Compose, Vitest.
+**Stack:** Node.js 22, TypeScript, NestJS 12 on Fastify, PostgreSQL 17 with Drizzle ORM, viem, Kafka (Redpanda locally), nginx, Prometheus, Docker Compose, Vitest.
+
+```
+                     operator backend
+                            | API key
+                            v
+          nginx: rate limit, request id, failover
+                 |                       |
+               api-1                   api-2           stateless, no keys
+                 |                       |
+                 v                       v
+     PostgreSQL: ledger, deposits, withdrawals, outbox
+                            ^
+                            |
+   worker: deposit indexer, withdrawal sender, outbox relay   (one leader each)
+           webhook delivery                                  (Kafka consumer group)
+        |                      |                              |
+        v                      v                              v
+     EVM node          Kafka: events, retry topics,     operator webhook endpoint
+                       dead-letter topic
+
+   Prometheus scrapes every API replica and the worker
+```
 
 ## Status
 
@@ -12,7 +34,7 @@ A custodial wallet backend for EVM chains, built the way a casino, exchange or p
 | 2     | Deposit indexer: block scanning, confirmations, reorg handling                    | done  |
 | 3     | Withdrawals: holds, limits, signing, nonce management, confirmation tracking      | done  |
 | 4     | Transactional outbox, Kafka, signed webhooks with retries and a dead-letter topic | done  |
-| 5     | Two API replicas behind nginx, metrics, alerting                                  | next  |
+| 5     | Two API replicas behind nginx, metrics, alerting                                  | done  |
 
 ## How money is modelled
 
@@ -92,6 +114,27 @@ state change + outbox row        outbox relay           webhook dispatcher
 
 [`scripts/webhook-receiver.mjs`](scripts/webhook-receiver.mjs) is a dependency-free example of the receiving side: signature check, timestamp tolerance and deduplication. The local stack runs it as the "operator".
 
+## Operations
+
+- **Two API replicas behind nginx.** API processes hold no state and no keys, so they scale out. nginx finds the replicas through Docker's DNS and re-resolves it, so replicas can come and go. Open-source nginx checks health passively: a replica that refuses connections or answers 502/503 is skipped for a few seconds, and the request goes to the other one if that is safe (GET, PUT, or any request that never reached a replica). Withdrawal requests carry an `Idempotency-Key`, so the operator can always retry them.
+- **Rate limit** in nginx, per client address and shared by all replicas: 100 requests/s with bursts of 200, then a 429 in the API's own error format.
+- **Request ids.** nginx passes the caller's `X-Request-Id` on, or makes one. The API logs it on every line and returns it, so one id finds a request in both logs.
+- **Metrics.** Each process serves `/metrics`, which nginx does not route. Next to HTTP and Node.js runtime metrics it reports the state of the wallet, read from the database and the node at each scrape:
+
+| Metric                                                                          | Shows                                                |
+| ------------------------------------------------------------------------------- | ---------------------------------------------------- |
+| `wallet_chain_head_block`, `wallet_indexer_block`, `wallet_indexer_halted`      | how far behind the indexer is; whether it stopped    |
+| `wallet_withdrawals_open{status}`, `wallet_withdrawals_oldest_open_age_seconds` | withdrawals in flight, and how old the oldest one is |
+| `wallet_withdrawals_queued_amount{asset}`, `wallet_hot_wallet_balance{asset}`   | what the hot wallet must pay next, and what it holds |
+| `wallet_outbox_unpublished`, `wallet_outbox_oldest_unpublished_age_seconds`     | events not yet in Kafka                              |
+| `wallet_webhook_deliveries_total{result}`                                       | webhooks delivered, retried, dead-lettered           |
+| `wallet_leader{role}`                                                           | which process runs each background job               |
+| `wallet_dependency_up{dependency}`                                              | whether the database and the node could be read      |
+
+- **Alerts** ([`ops/prometheus/alerts.yml`](ops/prometheus/alerts.yml)) start from what users notice: deposits credited late, withdrawals stuck, queued withdrawals the hot wallet cannot cover, events not reaching Kafka, webhooks dead-lettered, API errors and latency. A few causes page at once: the indexer halted after a deep reorg, a job with no leader, a node that stopped producing blocks. `promtool` unit tests check each alert against sample series in CI.
+
+Checked on the local stack: under about 60 requests/s through nginx (reads, user upserts and withdrawal requests), stopping and restarting each API replica in turn failed none of 2,750 requests; nginx moved 7 of them to the other replica, and the slowest took half a second. Stopping the worker fired `WorkerDown` after a minute.
+
 ## Running it
 
 Requires Docker.
@@ -100,7 +143,7 @@ Requires Docker.
 docker compose up --build
 ```
 
-This starts PostgreSQL and a local chain (Anvil, a block every 2 seconds, with a test token TUSD and a funded hot wallet), runs the migrations as a one-off job, then starts Redpanda (Kafka), the API on port 3000, a worker that runs the deposit indexer, the withdrawal sender, the outbox relay and webhook delivery, and a webhook receiver that plays the operator. Deposits are credited after 6 confirmations. OpenAPI docs are at <http://localhost:3000/docs>.
+This starts PostgreSQL and a local chain (Anvil, a block every 2 seconds, with a test token TUSD and a funded hot wallet), runs the migrations as a one-off job, then starts Redpanda (Kafka), two API replicas behind nginx on port 3000, a worker that runs the deposit indexer, the withdrawal sender, the outbox relay and webhook delivery, a webhook receiver that plays the operator, and Prometheus on port 9090. Deposits are credited after 6 confirmations. OpenAPI docs are at <http://localhost:3000/docs>.
 
 ```bash
 KEY=dev-api-key-change-me-0123456789abcdef
@@ -150,6 +193,8 @@ docker compose logs -f webhook-receiver
 # withdrawal.confirmed user=player-1 100000000000000000 ETH status=confirmed tx=0x...
 ```
 
+Prometheus shows its scrape targets (both replicas and the worker) at <http://localhost:9090/targets> and the alerts at <http://localhost:9090/alerts>. To see one fire, stop the worker for a minute: `docker compose stop worker`.
+
 ## Tests
 
 ```bash
@@ -157,6 +202,7 @@ npm ci
 npm test                                          # unit tests
 docker compose -f docker-compose.test.yml up -d   # PostgreSQL, Anvil and Redpanda for integration tests
 npm run test:int                                  # integration tests against a real database, chain and broker
+npm run test:ops                                  # alert rule unit tests (promtool) and nginx config check
 ```
 
 The integration tests run against PostgreSQL, Anvil and Redpanda, not mocks. Among other things they check that 25 concurrent withdrawals racing for one balance never overdraw it, that transfers locking the same accounts in opposite directions never deadlock, that the database refuses an unbalanced or edited ledger even when the service is bypassed, and that concurrent creation of one user yields one user and one address.
@@ -173,6 +219,7 @@ src/
   deposits/     block scanner, indexer with reorg handling, deposits API
   kafka/        producer, consumers and topic setup
   ledger/       double-entry posting, balances, history
+  metrics/      Prometheus metrics: HTTP, jobs, and wallet state read at scrape time
   outbox/       events written with each change, relay to Kafka
   users/        operator API for users
   wallet/       HD deposit address derivation from an xpub, hot wallet signer
@@ -181,6 +228,16 @@ src/
   workers/      leader election for background jobs
 contracts/      TestUSD, a minimal ERC-20 for local use, and its compiled runtime code (npm run contracts:build)
 drizzle/        SQL migrations, including the ledger invariants
-scripts/       webhook receiver example, xpub derivation, contract build
+ops/            nginx config, Prometheus config, alert rules and their tests
+scripts/        webhook receiver example, xpub derivation, contract build
 test/           integration tests
 ```
+
+## Not built
+
+Things a production deployment would need that this project leaves out, on purpose or for now:
+
+- **Sweeping.** Deposits stay on their deposit addresses; nothing moves them to the hot wallet or to cold storage, and the hot wallet is topped up by hand.
+- **Key management.** The hot wallet key comes from an environment variable. The signer interface is narrow so a KMS or HSM signer can replace it.
+- **Dead-letter redrive.** Parked webhooks are re-sent with `rpk`, not with a tool of the service.
+- **More chains.** One EVM chain per deployment.

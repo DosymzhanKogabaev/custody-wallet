@@ -1,5 +1,6 @@
 import { BeforeApplicationShutdown, Injectable, OnApplicationBootstrap } from '@nestjs/common';
 import { AppConfig } from '../config/config.module.js';
+import { MetricsService } from '../metrics/metrics.service.js';
 import { LockNamespace, runAsLeader } from '../workers/leader-lock.js';
 import { DepositIndexer } from './deposit-indexer.js';
 
@@ -11,6 +12,7 @@ export class IndexerWorker implements OnApplicationBootstrap, BeforeApplicationS
 
   constructor(
     private readonly config: AppConfig,
+    private readonly metrics: MetricsService,
     private readonly indexer: DepositIndexer,
   ) {}
 
@@ -18,7 +20,12 @@ export class IndexerWorker implements OnApplicationBootstrap, BeforeApplicationS
     const { env } = this.config;
     if (!env.WORKERS.includes('indexer')) return;
     this.running = runAsLeader(
-      { name: 'indexer', databaseUrl: env.DATABASE_URL, lockKey: [LockNamespace.indexer, env.CHAIN_ID] },
+      {
+        name: 'indexer',
+        databaseUrl: env.DATABASE_URL,
+        lockKey: [LockNamespace.indexer, env.CHAIN_ID],
+        onChange: (leader) => this.metrics.leader.set({ role: 'indexer' }, leader ? 1 : 0),
+      },
       this.stop.signal,
       ({ signal }) => this.indexer.run(signal),
     );

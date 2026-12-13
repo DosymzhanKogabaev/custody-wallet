@@ -1,0 +1,22 @@
+# Prometheus for the local stack. Short intervals so changes show up quickly;
+# 15-30 s is usual in production.
+global:
+  scrape_interval: 5s
+  evaluation_interval: 5s
+
+rule_files:
+  - alerts.yml
+
+scrape_configs:
+  # Every API replica, found through Docker's DNS, so scaling needs no config change.
+  - job_name: wallet-api
+    dns_sd_configs:
+      - names: [api]
+        type: A
+        port: 3000
+        refresh_interval: 5s
+
+  # A fixed target, so a stopped worker shows as up == 0 instead of disappearing.
+  - job_name: wallet-worker
+    static_configs:
+      - targets: ['worker:3000']

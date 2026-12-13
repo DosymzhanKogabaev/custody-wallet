@@ -49,3 +49,20 @@ services:
       interval: 2s
       timeout: 5s
       retries: 30
+
+  # Checks of the ops config, run on demand: `npm run test:ops`. Not started by `up`.
+  promtool:
+    image: prom/prometheus:v3.17.0
+    profiles: [tools]
+    entrypoint: [promtool]
+    command: [test, rules, /etc/prometheus/alerts.test.yml]
+    volumes:
+      - ./ops/prometheus:/etc/prometheus:ro
+
+  nginx-check:
+    image: nginx:1.30-alpine
+    profiles: [tools]
+    entrypoint: [nginx]
+    command: [-t, -q]
+    volumes:
+      - ./ops/nginx/nginx.conf:/etc/nginx/nginx.conf:ro

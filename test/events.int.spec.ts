@@ -7,6 +7,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { outboxEvents } from '../src/db/schema.js';
 import { DepositIndexer } from '../src/deposits/deposit-indexer.js';
 import { KafkaService } from '../src/kafka/kafka.service.js';
+import { MetricsService } from '../src/metrics/metrics.service.js';
 import { OutboxRelay } from '../src/outbox/outbox-relay.js';
 import type { EventEnvelope } from '../src/outbox/outbox.service.js';
 import { UsersService } from '../src/users/users.service.js';
@@ -116,6 +117,12 @@ describe('Events: outbox, Kafka and webhooks', () => {
     return user.id;
   }
 
+  /** Webhook delivery counters by result, from the metrics this process exports. */
+  async function deliveries(): Promise<Record<string, number>> {
+    const { values } = await t.app.get(MetricsService).webhookDeliveries.get();
+    return Object.fromEntries(values.map((sample) => [String(sample.labels.result), sample.value]));
+  }
+
   /** Runs a background loop for the duration of `body`. */
   async function running(loop: (signal: AbortSignal) => Promise<void>, body: () => Promise<void>): Promise<void> {
     const stop = new AbortController();
@@ -211,6 +218,7 @@ describe('Events: outbox, Kafka and webhooks', () => {
     const [event] = await events();
     receiver.respond = (eventId) => (eventId === event!.id ? 500 : 200);
     const kafka = t.app.get(KafkaService);
+    const before = await deliveries();
 
     const dispatcher = t.app.get(WebhookDispatcher);
     const relay = t.app.get(OutboxRelay);
@@ -236,6 +244,10 @@ describe('Events: outbox, Kafka and webhooks', () => {
     expect(parked?.headers.get('attempts')).toBe('3');
     expect(parked?.headers.get('last-error')).toBe('HTTP 500');
     expect(JSON.parse(parked!.value)).toEqual(event);
+
+    const after = await deliveries();
+    expect((after.retried ?? 0) - (before.retried ?? 0)).toBe(2);
+    expect((after.dead_lettered ?? 0) - (before.dead_lettered ?? 0)).toBe(1);
   });
 });
 

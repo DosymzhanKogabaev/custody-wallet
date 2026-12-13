@@ -112,17 +112,44 @@ services:
         condition: service_healthy
     restart: 'no'
 
+  # Two replicas behind nginx. Neither publishes a port: clients go through nginx on 3000.
   api:
     build: .
+    deploy:
+      replicas: 2
     environment:
       <<: *app-env
       NODE_ENV: production
       API_DOCS: 'true'
-    ports:
-      - '3000:3000'
     depends_on:
       migrate:
         condition: service_completed_successfully
+
+  nginx:
+    image: nginx:1.30-alpine
+    environment:
+      NGINX_ENTRYPOINT_QUIET_LOGS: '1'
+    ports:
+      - '3000:3000'
+    volumes:
+      - ./ops/nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+    depends_on:
+      api:
+        condition: service_healthy
+    healthcheck:
+      test: ['CMD-SHELL', 'wget -qO- http://127.0.0.1:3000/health/live']
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  # Scrapes every API replica and the worker, evaluates ops/prometheus/alerts.yml.
+  # Targets: http://localhost:9090/targets, alerts: http://localhost:9090/alerts
+  prometheus:
+    image: prom/prometheus:v3.17.0
+    ports:
+      - '9090:9090'
+    volumes:
+      - ./ops/prometheus:/etc/prometheus:ro
 
   # Same image, running the background jobs. Its HTTP port serves health checks only and is not published.
   worker:

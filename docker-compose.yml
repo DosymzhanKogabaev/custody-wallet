@@ -9,6 +9,7 @@ x-app-env: &app-env
   TOKENS: TUSD:0x5FbDB2315678afecb367f032d93F642f64180aa3:6:1000000
   RPC_URL: http://anvil:8545
   CONFIRMATIONS: '6'
+  WITHDRAWAL_LIMITS: ETH:5000000000000000000:20000000000000000000,TUSD:10000000000:50000000000
   DEPOSIT_XPUB: xpub6CzSmYb2ky2T6fK413p1yEjCG4sjoCuzw6C37d3XAshNSLtD98gqqp6etTQ6S2YrhT6yR6WrezTBc2GnU1zA9uBftsVG5KPYaGXP51LWDRD # dev-only key, mnemonic in test/support/env.ts
 
 services:
@@ -44,14 +45,23 @@ services:
       timeout: 3s
       retries: 20
 
-  # Places the TestUSD token at its configured address.
+  # Places the TestUSD token at its configured address and funds the dev hot wallet
+  # with 100 ETH and 1,000,000 TUSD, so withdrawals work before any sweeping exists.
   chain-setup:
     image: ghcr.io/foundry-rs/foundry:v1.5.1
-    # $$ escapes Compose interpolation, so the shell in the container runs the substitution.
+    environment:
+      ETH_RPC_URL: http://anvil:8545
+      TUSD: '0x5FbDB2315678afecb367f032d93F642f64180aa3'
+      HOT_WALLET: '0x7446CA2d9579d3389FB5e1f27FC5aaD1526a0656'
+      # Anvil's public dev key #0, prefunded on every Anvil chain.
+      FUNDER_KEY: '0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80'
+    # $$ escapes Compose interpolation, so the shell in the container sees $VAR and $(...).
     command:
-      [
-        'cast rpc --rpc-url http://anvil:8545 anvil_setCode 0x5FbDB2315678afecb367f032d93F642f64180aa3 "$$(cat /contracts/TestUSD.runtime.hex)"',
-      ]
+      - |
+        set -e
+        cast rpc anvil_setCode $$TUSD "$$(cat /contracts/TestUSD.runtime.hex)"
+        cast rpc anvil_setBalance $$HOT_WALLET 0x56BC75E2D63100000
+        cast send --private-key $$FUNDER_KEY $$TUSD "mint(address,uint256)" $$HOT_WALLET 1000000000000
     volumes:
       - ./contracts:/contracts:ro
     depends_on:
@@ -88,7 +98,9 @@ services:
     environment:
       <<: *app-env
       NODE_ENV: production
-      WORKERS: indexer
+      WORKERS: indexer,withdrawals
+      # Dev hot wallet: account 1 of the dev mnemonic in test/support/env.ts. Funded by chain-setup.
+      HOT_WALLET_PRIVATE_KEY: '0x8c6faaf190e607ff7e7551aca1cbc4a0b209d8c8cdb7e75d7bdf95e494c77b35'
     depends_on:
       migrate:
         condition: service_completed_successfully

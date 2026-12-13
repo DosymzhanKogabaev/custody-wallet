@@ -38,7 +38,7 @@ Every ledger transaction has a unique key derived from what caused it (`deposit:
 
 ## Deposit addresses come from an xpub; the API holds no private keys
 
-Deposit addresses use the standard path `m/44'/60'/0'/0/i`, derived from an account-level extended public key. The API can create addresses and recognise deposits but cannot sign anything, so leaking its config or memory does not lose funds. Signing for withdrawals will live in a separate worker (phase 3), and in production its key would sit in a KMS or HSM rather than an environment variable. The derivation index comes from a PostgreSQL sequence, so concurrent user creation never reuses an index; gaps from rolled-back transactions are harmless.
+Deposit addresses use the standard path `m/44'/60'/0'/0/i`, derived from an account-level extended public key. The API can create addresses and recognise deposits but cannot sign anything, so leaking its config or memory does not lose funds. Withdrawals are signed by a separate worker with its own hot wallet key (see below); in production that key would sit in a KMS or HSM rather than an environment variable. The derivation index comes from a PostgreSQL sequence, so concurrent user creation never reuses an index; gaps from rolled-back transactions are harmless.
 
 The deriver refuses an extended private key and an xpub from the wrong depth, two easy configuration mistakes that would otherwise produce valid-looking but wrong addresses.
 
@@ -103,3 +103,55 @@ The lock has no fencing token, so a leader that lost its connection can still fi
 The tests run against Anvil, a local EVM node. It can take snapshots and revert to them, which is how the tests stage reorgs: snapshot, send a deposit, let the indexer see it, revert, mine a different branch. That exercises the same RPC calls a real node answers, so the tests cover the code that talks to the chain, not a mock of it.
 
 The test token is a minimal ERC-20 written for this project (`contracts/TestUSD.sol`) with no constructor state. Its compiled runtime code is placed at the configured address with `anvil_setCode`, so the token address is the same on every run without depending on deployment order.
+
+## Withdrawals: hold first, sign later, in another process
+
+A withdrawal request does three things in one database transaction: it creates the withdrawal, checks the limits, and moves the amount from `available` to `held`. Either all of it happens or none of it, so there is never a withdrawal without its hold, and the user cannot spend the same funds twice while the transaction is on its way.
+
+Signing is a separate step in the withdrawals worker. That keeps the API fast and stateless, and it keeps the hot wallet key out of the API replicas, which face the network. In production the key would sit in a KMS or HSM and the worker would ask it to sign; `HotWallet` has a one-method interface so that swap is local.
+
+## Idempotency of requests
+
+The operator sends an `Idempotency-Key` header, unique per user. The same key with the same asset, amount and destination returns the existing withdrawal (200 instead of 201); the same key with different parameters is a 409, because that is a bug on the operator's side that should not be silently "fixed" by returning an unrelated withdrawal. A unique constraint on `(user_id, idempotency_key)` makes concurrent retries safe: the second insert waits for the first transaction and then sees the conflict.
+
+## Limits, and why the daily limit needs a lock
+
+Each asset has a per-withdrawal and a daily limit, configured explicitly; an asset without limits cannot be withdrawn at all, so forgetting to configure one fails closed. The daily limit counts every withdrawal of the last 24 hours that did not return the money (cancelled and failed ones do not count).
+
+Summing "today's withdrawals" and then inserting is a read-then-write race: ten parallel requests could each see room for one more. The request locks the user's `available` account row for that asset before summing, which serialises one user's withdrawals of one asset while leaving everyone else unaffected. The integration test fires ten requests at a limit that fits three and expects exactly three to succeed; without the lock it fails.
+
+A real operator would add more checks here: address screening (sanctions and stolen-funds lists), a manual approval queue above a threshold, and a cool-down after a password or 2FA change. They fit the same place in the flow.
+
+## Nonces: allocated by the service, never reused
+
+An account's transactions are mined strictly in nonce order, and two different transactions with the same nonce cannot both be mined. The worker allocates nonces itself rather than asking the node each time, because the node's pending count does not know about transactions the worker has signed but not yet sent:
+
+- the next nonce is one past the highest nonce this service has signed from that address; the very first one comes from the chain;
+- allocation runs under a transaction-scoped advisory lock, so it is sequential even if two signers ever overlapped;
+- a unique constraint on `(chain_id, from_address, nonce)` is the backstop: the database refuses a second transaction for a nonce.
+
+If the chain's nonce for the hot wallet is ahead of the highest nonce the service signed, something else has sent from the key. The worker refuses to sign anything more: either the key leaked or someone used it by hand, and in both cases continuing would produce transactions that can never be mined.
+
+## Store the signed transaction before sending it
+
+The worker signs, stores the raw transaction and its hash in the same transaction that assigns the nonce, and only then sends it. Every failure between those steps resolves the same way: the next tick sends the stored bytes. Re-sending identical bytes is harmless; the node answers "already known" or "nonce too low", which the worker treats as success. A withdrawal sent but never recorded as sent, or sent twice, cannot pay twice, because it is the same transaction.
+
+The same mechanism handles a node that drops a transaction from its mempool: a sent withdrawal with no receipt after `WITHDRAWAL_REBROADCAST_MS` is sent again.
+
+What it does not handle yet is a transaction stuck because its fee is too low. Fixing that means a replacement transaction with the same nonce and a higher fee, which has a different hash; the worker would then have to track every hash it signed for that nonce and settle on whichever one is mined. That needs an "attempts" table per withdrawal and is the next thing I would add.
+
+## Hot wallet balance checks are conservative
+
+Before signing, the worker checks that the hot wallet can pay the amount plus the maximum gas, after subtracting everything already signed or sent but not settled. A transaction that is mined but not yet confirmed is subtracted twice (once by the chain, once by the worker), which can delay a withdrawal by a few blocks but can never sign more than the wallet holds. An under-funded withdrawal is not failed: it stays pending, the worker logs it, and it goes out once the wallet is topped up.
+
+## Gas is the operator's cost, booked in the native coin
+
+The user receives exactly the amount they requested; the operator pays gas. Every mined withdrawal books its real fee (`gasUsed x effectiveGasPrice`) as a separate ledger transaction moving value from `custody` to the `network_fees` expense account, in the native coin, also when the withdrawal was a token transfer. A reverted transaction still paid gas, so it is booked too, while the user's hold is released. The integration test checks that the booked fee equals what the hot wallet's on-chain balance actually lost.
+
+## Confirmations for withdrawals come from the node
+
+Deposits count confirmations from the indexer's verified chain; withdrawals use the node's head and the transaction receipt. If a reorg removes a withdrawal's block before it is confirmed, the receipt disappears and the worker simply keeps waiting; the transaction is valid on the new branch too and is normally mined again. If it is not (another transaction took the nonce), the withdrawal stays `broadcast` and the stale-rebroadcast path keeps retrying, which an alert on old `broadcast` withdrawals would catch.
+
+## Not built: sweeping and cold storage
+
+Deposits stay on the users' deposit addresses, and withdrawals are paid from a separately funded hot wallet. A complete custodian also sweeps deposits into the hot wallet (for tokens that first requires sending gas to each deposit address, or using deposit contracts) and keeps most funds in cold storage, refilling the hot wallet in batches. The ledger already supports this: sweeps and refills move funds between the wallet's own addresses and do not change any user balance, only how `custody` is split.

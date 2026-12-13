@@ -10,8 +10,8 @@ A custodial wallet backend for EVM chains, built the way a casino, exchange or p
 | ----- | --------------------------------------------------------------------------------- | ------- |
 | 1     | Ledger, users, HD deposit addresses, operator API, Docker, CI                     | done    |
 | 2     | Deposit indexer: block scanning, confirmations, reorg handling                    | done    |
-| 3     | Withdrawals: holds, limits, signing, nonce management, confirmation tracking      | next    |
-| 4     | Transactional outbox, Kafka, signed webhooks with retries and a dead-letter topic | planned |
+| 3     | Withdrawals: holds, limits, signing, nonce management, confirmation tracking      | done    |
+| 4     | Transactional outbox, Kafka, signed webhooks with retries and a dead-letter topic | next    |
 | 5     | Two API replicas behind nginx, metrics, alerting                                  | planned |
 
 ## How money is modelled
@@ -58,6 +58,21 @@ detected ──(N confirmations)──> pending ──> credited      (posted to
 
 The test suite stages these situations on a real local chain (Anvil): a deposit whose block is replaced, a replacement chain shorter than the indexed one, a transaction mined again in a different block, and a reorg deeper than the confirmation depth.
 
+## Withdrawals
+
+```
+request ──> pending ──(signer)──> signed ──(node accepts)──> broadcast ──(N confirmations)──> confirmed
+   │           │                                                  └──(reverted on chain)──> failed
+   │           └──(cancel)──> cancelled
+   └── rejected: limits, insufficient funds, own address
+```
+
+- **Request.** The operator sends an `Idempotency-Key` header; a retry returns the same withdrawal. The request is checked against a per-withdrawal and a daily limit per asset, and the amount moves from `available` to `held` in the same transaction that creates the withdrawal. Concurrent requests of one user are serialised, so together they cannot exceed the daily limit.
+- **Signing** happens in the withdrawals worker, the only process with the hot wallet key; API replicas have none. Nonces are allocated one after another under a lock, and a unique `(sender, nonce)` constraint makes it impossible to sign two transactions with one nonce. If the hot wallet cannot cover a withdrawal plus gas, the withdrawal waits.
+- **Sending.** The signed transaction is stored before it is first sent. After a crash, or when a node drops it, the very same bytes are sent again, so a retry can never pay twice.
+- **Settling.** After N confirmations the held amount leaves the ledger, and the gas the hot wallet paid is booked as a network fee, also for token withdrawals and reverted transactions. A reverted withdrawal releases its hold back to the user.
+- **Safety stop.** If the hot wallet's nonce on chain is ahead of what the service has signed, something else is using the key, and the worker stops signing.
+
 ## Running it
 
 Requires Docker.
@@ -66,7 +81,7 @@ Requires Docker.
 docker compose up --build
 ```
 
-This starts PostgreSQL and a local chain (Anvil, a block every 2 seconds, with a test token TUSD), runs the migrations as a one-off job, then starts the API on port 3000 and the indexer worker. Deposits are credited after 6 confirmations. OpenAPI docs are at <http://localhost:3000/docs>.
+This starts PostgreSQL and a local chain (Anvil, a block every 2 seconds, with a test token TUSD and a funded hot wallet), runs the migrations as a one-off job, then starts the API on port 3000 and a worker that runs the deposit indexer and the withdrawal sender. Deposits are credited after 6 confirmations. OpenAPI docs are at <http://localhost:3000/docs>.
 
 ```bash
 KEY=dev-api-key-change-me-0123456789abcdef
@@ -95,6 +110,17 @@ docker compose exec anvil cast send $RPC 0x5FbDB2315678afecb367f032d93F642f64180
 curl -H "Authorization: Bearer $KEY" localhost:3000/v1/users/player-1/deposits
 ```
 
+Then withdraw part of it:
+
+```bash
+curl -X POST -H "Authorization: Bearer $KEY" -H "Idempotency-Key: payout-1" -H "Content-Type: application/json" \
+  -d '{"asset":"ETH","amount":"100000000000000000","to":"0x000000000000000000000000000000000000bEEF"}' \
+  localhost:3000/v1/users/player-1/withdrawals
+
+# pending -> signed -> broadcast -> confirmed, with the nonce, tx hash and fee
+curl -H "Authorization: Bearer $KEY" localhost:3000/v1/withdrawals/<id>
+```
+
 ## Tests
 
 ```bash
@@ -110,17 +136,18 @@ The integration tests run against PostgreSQL and Anvil, not mocks. Among other t
 
 ```
 src/
-  assets/     configured assets, registered in the database on start
-  chain/      JSON-RPC client
-  common/     errors, API key guard, error filter
-  config/     environment schema (zod), validated at start
-  db/         Drizzle schema, migrations runner
-  deposits/   block scanner, indexer with reorg handling, deposits API
-  ledger/     double-entry posting, balances, history
-  users/      operator API for users
-  wallet/     HD deposit address derivation from an xpub
-  workers/    leader election for background jobs
-contracts/    TestUSD, a minimal ERC-20 for local use, and its compiled runtime code (npm run contracts:build)
-drizzle/      SQL migrations, including the ledger invariants
-test/         integration tests
+  assets/       configured assets, registered in the database on start
+  chain/        JSON-RPC client
+  common/       errors, API key guard, error filter
+  config/       environment schema (zod), validated at start
+  db/           Drizzle schema, migrations runner
+  deposits/     block scanner, indexer with reorg handling, deposits API
+  ledger/       double-entry posting, balances, history
+  users/        operator API for users
+  wallet/       HD deposit address derivation from an xpub, hot wallet signer
+  withdrawals/  requests and limits, signing with nonce management, confirmation tracking
+  workers/      leader election for background jobs
+contracts/      TestUSD, a minimal ERC-20 for local use, and its compiled runtime code (npm run contracts:build)
+drizzle/        SQL migrations, including the ledger invariants
+test/           integration tests
 ```

@@ -28,7 +28,7 @@ export async function createTestApp(): Promise<TestApp> {
  */
 export async function resetDatabase(db: Database): Promise<void> {
   await db.execute(
-    sql`TRUNCATE users, deposit_addresses, ledger_accounts, ledger_transactions, ledger_entries, deposits, chain_blocks, indexer_state RESTART IDENTITY CASCADE`,
+    sql`TRUNCATE users, deposit_addresses, ledger_accounts, ledger_transactions, ledger_entries, deposits, chain_blocks, indexer_state, withdrawals RESTART IDENTITY CASCADE`,
   );
   await db.execute(sql`ALTER SEQUENCE deposit_address_index_seq RESTART`);
 }

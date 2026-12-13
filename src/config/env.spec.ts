@@ -32,6 +32,12 @@ describe('loadEnv', () => {
     ]);
   });
 
+  it('parses withdrawal limits per asset', () => {
+    const env = loadEnv({ ...base, WITHDRAWAL_LIMITS: 'ETH:10:100' });
+    expect(env.WITHDRAWAL_LIMITS.get('ETH')).toEqual({ maxPerTransaction: 10n, maxPerDay: 100n });
+    expect(env.WITHDRAWAL_LIMITS.has('TUSD')).toBe(false);
+  });
+
   it('parses the worker list', () => {
     expect(loadEnv({ ...base, WORKERS: ' indexer ' }).WORKERS).toEqual(['indexer']);
   });
@@ -45,6 +51,10 @@ describe('loadEnv', () => {
     ['a websocket RPC url', { RPC_URL: 'ws://localhost:8545' }],
     ['an unknown worker', { WORKERS: 'indexer,miner' }],
     ['a reorg window shorter than the confirmation depth', { CONFIRMATIONS: '20', MAX_REORG_DEPTH: '10' }],
+    ['a withdrawal limit for an unknown asset', { WITHDRAWAL_LIMITS: 'DOGE:1:10' }],
+    ['a per-withdrawal limit above the daily one', { WITHDRAWAL_LIMITS: 'ETH:11:10' }],
+    ['the withdrawals worker without a hot wallet key', { WORKERS: 'withdrawals' }],
+    ['a malformed hot wallet key', { HOT_WALLET_PRIVATE_KEY: '0x1234' }],
   ])('rejects %s', (_name, override) => {
     expect(() => loadEnv({ ...base, ...override })).toThrow(/Invalid environment/);
   });

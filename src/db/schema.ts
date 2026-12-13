@@ -226,3 +226,74 @@ export const indexerState = pgTable('indexer_state', {
   haltedReason: text('halted_reason'),
   haltedAt: timestamp('halted_at', { withTimezone: true }),
 });
+
+/**
+ * pending: funds held, waiting for the signer.
+ * signed: nonce assigned and the raw transaction stored, not yet accepted by a node.
+ * broadcast: accepted by a node, waiting for confirmations.
+ * confirmed: mined, confirmed and settled in the ledger.
+ * failed: mined but reverted; the hold was released.
+ * cancelled: cancelled before signing; the hold was released.
+ */
+export const withdrawalStatus = pgEnum('withdrawal_status', [
+  'pending',
+  'signed',
+  'broadcast',
+  'confirmed',
+  'failed',
+  'cancelled',
+]);
+
+export const withdrawals = pgTable(
+  'withdrawals',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    chainId: integer('chain_id').notNull(),
+    userId: uuid('user_id')
+      .notNull()
+      .references(() => users.id),
+    assetId: uuid('asset_id')
+      .notNull()
+      .references(() => assets.id),
+    /** The operator's Idempotency-Key header, unique per user. */
+    idempotencyKey: text('idempotency_key').notNull(),
+    toAddress: text('to_address').notNull(),
+    amount: amount('amount').notNull(),
+    status: withdrawalStatus('status').notNull().default('pending'),
+    fromAddress: text('from_address'),
+    nonce: integer('nonce'),
+    txHash: text('tx_hash'),
+    /** Stored before the first broadcast, so a retry sends the very same transaction. */
+    rawTransaction: text('raw_transaction'),
+    /** gas limit x max fee per gas: the most this transaction can cost in the native coin. */
+    maxFee: amount('max_fee'),
+    /** gas used x effective gas price, known once mined. */
+    fee: amount('fee'),
+    blockNumber: bigint('block_number', { mode: 'number' }),
+    failureReason: text('failure_reason'),
+    createdAt: createdAt(),
+    updatedAt: updatedAt(),
+    signedAt: timestamp('signed_at', { withTimezone: true }),
+    lastBroadcastAt: timestamp('last_broadcast_at', { withTimezone: true }),
+    completedAt: timestamp('completed_at', { withTimezone: true }),
+  },
+  (t) => [
+    unique('withdrawals_user_idempotency_uq').on(t.userId, t.idempotencyKey),
+    // Two different transactions must never be signed with one nonce: only one of them could be mined.
+    unique('withdrawals_sender_nonce_uq').on(t.chainId, t.fromAddress, t.nonce),
+    unique('withdrawals_tx_hash_uq').on(t.txHash),
+    index('withdrawals_open_idx')
+      .on(t.chainId, t.status, t.createdAt)
+      .where(sql`${t.status} IN ('pending', 'signed', 'broadcast')`),
+    index('withdrawals_user_idx').on(t.userId, t.assetId, t.createdAt),
+    check('withdrawals_amount_positive', sql`${t.amount} > 0`),
+    check(
+      'withdrawals_signed_has_transaction',
+      sql`(${t.status} IN ('pending', 'cancelled')) = (${t.rawTransaction} IS NULL)`,
+    ),
+    check(
+      'withdrawals_transaction_complete',
+      sql`(${t.rawTransaction} IS NULL) = (${t.txHash} IS NULL AND ${t.nonce} IS NULL AND ${t.fromAddress} IS NULL)`,
+    ),
+  ],
+);

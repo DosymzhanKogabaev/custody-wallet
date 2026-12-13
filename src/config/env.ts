@@ -51,7 +51,7 @@ const tokens = z
   });
 
 /** Background jobs this process runs. API replicas run none; one worker deployment runs them. */
-export const WORKER_NAMES = ['indexer'] as const;
+export const WORKER_NAMES = ['indexer', 'withdrawals'] as const;
 export type WorkerName = (typeof WORKER_NAMES)[number];
 
 const workers = z
@@ -64,6 +64,39 @@ const workers = z
       .filter(Boolean),
   )
   .pipe(z.array(z.enum(WORKER_NAMES)));
+
+export interface WithdrawalLimit {
+  maxPerTransaction: bigint;
+  maxPerDay: bigint;
+}
+
+/**
+ * WITHDRAWAL_LIMITS is a comma-separated list of `SYMBOL:maxPerTransaction:maxPerDay` in base units.
+ * An asset without an entry cannot be withdrawn: limits are opt-in per asset, never unlimited by omission.
+ */
+const withdrawalLimits = z
+  .string()
+  .default('')
+  .transform((raw, ctx) => {
+    const limits = new Map<string, WithdrawalLimit>();
+    for (const spec of raw
+      .split(',')
+      .map((part) => part.trim())
+      .filter(Boolean)) {
+      const [symbol, perTransaction, perDay] = spec.split(':');
+      if (!symbol || !SYMBOL.test(symbol) || !perTransaction || !perDay || !/^\d+$/.test(perTransaction + perDay)) {
+        ctx.addIssue({ code: 'custom', message: `bad withdrawal limit "${spec}"` });
+        continue;
+      }
+      const limit = { maxPerTransaction: BigInt(perTransaction), maxPerDay: BigInt(perDay) };
+      if (limit.maxPerTransaction === 0n || limit.maxPerTransaction > limit.maxPerDay) {
+        ctx.addIssue({ code: 'custom', message: `"${spec}": need 0 < maxPerTransaction <= maxPerDay` });
+        continue;
+      }
+      limits.set(symbol, limit);
+    }
+    return limits;
+  });
 
 export const envSchema = z
   .object({
@@ -103,10 +136,34 @@ export const envSchema = z
     INDEXER_START_BLOCK: z.coerce.number().int().min(0).optional(),
     INDEXER_POLL_INTERVAL_MS: z.coerce.number().int().min(50).default(2000),
     WORKERS: workers,
+
+    WITHDRAWAL_LIMITS: withdrawalLimits,
+    /**
+     * Key of the hot wallet that sends withdrawals. Only the process running the
+     * `withdrawals` worker gets it; API replicas never do. In production it would
+     * live in a KMS or HSM, and the worker would ask it to sign.
+     */
+    HOT_WALLET_PRIVATE_KEY: z
+      .string()
+      .regex(/^0x[0-9a-fA-F]{64}$/, 'must be a 32-byte hex private key')
+      .optional(),
+    /** A broadcast withdrawal with no receipt after this long is sent to the node again. */
+    WITHDRAWAL_REBROADCAST_MS: z.coerce.number().int().min(1000).default(60_000),
   })
   .refine((env) => env.MAX_REORG_DEPTH >= env.CONFIRMATIONS, {
     message: 'MAX_REORG_DEPTH must be at least CONFIRMATIONS',
     path: ['MAX_REORG_DEPTH'],
+  })
+  .refine(
+    (env) =>
+      [...env.WITHDRAWAL_LIMITS.keys()].every(
+        (symbol) => symbol === env.NATIVE_SYMBOL || env.TOKENS.some((token) => token.symbol === symbol),
+      ),
+    { message: 'WITHDRAWAL_LIMITS names an asset that is not configured', path: ['WITHDRAWAL_LIMITS'] },
+  )
+  .refine((env) => !env.WORKERS.includes('withdrawals') || env.HOT_WALLET_PRIVATE_KEY, {
+    message: 'the withdrawals worker needs HOT_WALLET_PRIVATE_KEY',
+    path: ['HOT_WALLET_PRIVATE_KEY'],
   });
 
 export type Env = z.infer<typeof envSchema>;

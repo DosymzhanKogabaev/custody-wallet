@@ -1,6 +1,8 @@
 import { readFileSync } from 'node:fs';
 import {
   createPublicClient,
+  encodeAbiParameters,
+  keccak256,
   createTestClient,
   createWalletClient,
   defineChain,
@@ -18,6 +20,8 @@ export const TUSD_ABI = parseAbi([
   'function transfer(address to, uint256 value) returns (bool)',
   'function balanceOf(address owner) view returns (uint256)',
 ]);
+/** Storage slot of TestUSD's balanceOf mapping (after totalSupply at slot 0). */
+const BALANCE_OF_SLOT = 1n;
 
 // Anvil's well-known development account #1. It holds test ETH on every Anvil chain and nothing anywhere else.
 const PAYER_KEY: Hex = '0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d';
@@ -99,5 +103,36 @@ export class TestChain {
     });
     await this.public.waitForTransactionReceipt({ hash, pollingInterval: 50 });
     return hash;
+  }
+
+  ethBalance(address: Address): Promise<bigint> {
+    return this.public.getBalance({ address });
+  }
+
+  tokenBalance(address: Address): Promise<bigint> {
+    return this.public.readContract({
+      address: TUSD_ADDRESS,
+      abi: TUSD_ABI,
+      functionName: 'balanceOf',
+      args: [address],
+    });
+  }
+
+  setEthBalance(address: Address, value: bigint): Promise<void> {
+    return this.control.setBalance({ address, value });
+  }
+
+  /** Overwrites a TUSD balance directly in storage, e.g. to make a signed transfer revert when it is mined. */
+  setTokenBalance(address: Address, value: bigint): Promise<void> {
+    const slot = keccak256(encodeAbiParameters([{ type: 'address' }, { type: 'uint256' }], [address, BALANCE_OF_SLOT]));
+    return this.control.setStorageAt({
+      address: TUSD_ADDRESS,
+      index: slot,
+      value: encodeAbiParameters([{ type: 'uint256' }], [value]),
+    });
+  }
+
+  nonceOf(address: Address): Promise<number> {
+    return this.public.getTransactionCount({ address, blockTag: 'latest' });
   }
 }

@@ -5,6 +5,9 @@ import { errorMessage, sleep } from '../common/sleep.js';
 /** Advisory lock keys, first half. The second half identifies the instance, e.g. the chain id. */
 export const LockNamespace = {
   indexer: 727_100,
+  withdrawals: 727_101,
+  /** Transaction-scoped lock around nonce allocation. */
+  nonces: 727_102,
 } as const;
 
 export interface LeaderOptions {

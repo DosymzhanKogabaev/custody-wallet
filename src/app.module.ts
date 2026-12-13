@@ -12,6 +12,7 @@ import { HealthController } from './health/health.controller.js';
 import { LedgerModule } from './ledger/ledger.module.js';
 import { UsersModule } from './users/users.module.js';
 import { WalletModule } from './wallet/wallet.module.js';
+import { WithdrawalsModule } from './withdrawals/withdrawals.module.js';
 
 @Module({
   imports: [
@@ -44,6 +45,7 @@ import { WalletModule } from './wallet/wallet.module.js';
     UsersModule,
     ChainModule,
     DepositsModule,
+    WithdrawalsModule,
   ],
   controllers: [HealthController],
   providers: [{ provide: APP_GUARD, useClass: ApiKeyGuard }],
